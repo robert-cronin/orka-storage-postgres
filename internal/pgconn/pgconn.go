@@ -46,6 +46,14 @@ const (
 	MaxConnLifetimeJitter = 5 * time.Minute
 	MaxConnIdleTime       = 5 * time.Minute
 	HealthCheckPeriod     = 30 * time.Second
+	// PingIdleAfter is how long a connection must have sat idle for the pool
+	// to ping it before handing it out. pgxpool's own default is one second,
+	// which costs a call that arrives every few seconds a round trip before
+	// its transaction. A connection used more recently than this is handed
+	// out as it is: if the server dropped it meanwhile, as in a failover,
+	// the call that gets it fails as unavailable, once, and the pool
+	// replaces the connection.
+	PingIdleAfter = 30 * time.Second
 )
 
 // Options configures connections to one dataset.
@@ -60,6 +68,11 @@ type Options struct {
 	Tokens *TokenSource
 	// MaxConns bounds the pool. Zero keeps pgxpool's default.
 	MaxConns int32
+	// MinConns is how many connections the pool opens at once and keeps,
+	// idle or not, so that a call after a quiet spell does not wait for a
+	// new connection and its sign-in. It is capped at the pool's size. Zero
+	// keeps none.
+	MinConns int32
 	// PasswordHosts are the hosts besides loopback addresses and Unix
 	// sockets that AuthPassword may reach, such as a CI database's service
 	// name.
@@ -100,7 +113,15 @@ func Configure(config *pgxpool.Config, options Options) error {
 	if options.MaxConns > 0 {
 		config.MaxConns = options.MaxConns
 	}
+	config.MinConns = max(0, min(options.MinConns, config.MaxConns))
+	config.ShouldPing = shouldPing
 	return nil
+}
+
+// shouldPing reports whether the pool pings a connection before it hands it
+// out: only one that sat idle longer than PingIdleAfter.
+func shouldPing(_ context.Context, params pgxpool.ShouldPingParams) bool {
+	return params.IdleDuration > PingIdleAfter
 }
 
 // ConfigureConn sets up a single connection, such as the migration

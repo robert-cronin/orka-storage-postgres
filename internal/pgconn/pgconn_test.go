@@ -83,8 +83,44 @@ func TestConfigureSetsTheSessionAndPool(t *testing.T) {
 	require.Equal(t, "adapter", params["application_name"])
 	require.NotEmpty(t, params["idle_in_transaction_session_timeout"])
 	require.EqualValues(t, 7, config.MaxConns)
+	require.Zero(t, config.MinConns, "no connection is kept unless asked for")
 	require.Equal(t, MaxConnLifetime, config.MaxConnLifetime)
 	require.Nil(t, config.BeforeConnect)
+}
+
+// A pool keeps the connections it is asked to, but never more than it may
+// open.
+func TestConfigureKeepsMinConnsWithinThePool(t *testing.T) {
+	for _, c := range []struct{ maxConns, minConns, want int32 }{
+		{maxConns: 16, minConns: 4, want: 4},
+		{maxConns: 2, minConns: 4, want: 2},
+		{maxConns: 16, minConns: 0, want: 0},
+		{maxConns: 16, minConns: -1, want: 0},
+		{maxConns: 16, minConns: 16, want: 16},
+	} {
+		config := withPassword(t, "postgres://adapter@localhost:5432/orka")
+		require.NoError(t, Configure(config, Options{Schema: "orka", Auth: AuthPassword, MaxConns: c.maxConns, MinConns: c.minConns}))
+		require.Equal(t, c.want, config.MinConns, "max %d, min %d", c.maxConns, c.minConns)
+	}
+}
+
+// The pool pings a connection before handing it out only when it has sat
+// idle long enough that the server or the network may have dropped it, so a
+// connection in steady use costs no round trip before its transaction.
+func TestConfigurePingsOnlyLongIdleConnections(t *testing.T) {
+	config := withPassword(t, "postgres://adapter@localhost:5432/orka")
+	require.NoError(t, Configure(config, Options{Schema: "orka", Auth: AuthPassword}))
+	require.NotNil(t, config.ShouldPing)
+	for idle, want := range map[time.Duration]bool{
+		0:                           false,
+		2 * time.Second:             false,
+		PingIdleAfter:               false,
+		PingIdleAfter + time.Second: true,
+		MaxConnIdleTime:             true,
+	} {
+		require.Equal(t, want, config.ShouldPing(t.Context(), pgxpool.ShouldPingParams{IdleDuration: idle}), "idle %s", idle)
+	}
+	require.Less(t, PingIdleAfter, MaxConnIdleTime, "a connection idle long enough to be closed is pinged first if it is used")
 }
 
 func TestPasswordAuthenticationToAzureIsRefused(t *testing.T) {
