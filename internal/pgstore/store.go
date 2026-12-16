@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -266,14 +267,38 @@ func collectDatasetTables(rows pgx.Rows) ([]string, error) {
 	return tables, nil
 }
 
-// tablesHaveRecords reports whether any of tables holds a row.
+// checkedFirst are the tables tablesHaveRecords checks before the others: a
+// dataset in use has a row in each, and few writes touch them. The check
+// stops at the first table that holds a row, and scanning a table takes a
+// predicate lock on the whole of it, which conflicts with every concurrent
+// write to that table. Describe runs every few seconds, so its lock belongs
+// on a table only an epoch advance writes, not on whichever busy table sorts
+// first.
+var checkedFirst = []string{"controller_epochs"}
+
+// checkOrder returns tables with those of checkedFirst in front, otherwise
+// in the order given.
+func checkOrder(tables []string) []string {
+	ordered := make([]string, 0, len(tables))
+	for _, first := range []bool{true, false} {
+		for _, table := range tables {
+			if slices.Contains(checkedFirst, table) == first {
+				ordered = append(ordered, table)
+			}
+		}
+	}
+	return ordered
+}
+
+// tablesHaveRecords reports whether any of tables holds a row. It reads no
+// further than the first table that does, in checkOrder.
 func tablesHaveRecords(ctx context.Context, tx pgx.Tx, tables []string) (bool, error) {
 	if len(tables) == 0 {
 		return false, nil
 	}
-	checks := make([]string, len(tables))
-	for i, table := range tables {
-		checks[i] = "EXISTS (SELECT 1 FROM " + pgx.Identifier{table}.Sanitize() + ")"
+	checks := make([]string, 0, len(tables))
+	for _, table := range checkOrder(tables) {
+		checks = append(checks, "EXISTS (SELECT 1 FROM "+pgx.Identifier{table}.Sanitize()+")")
 	}
 	var populated bool
 	if err := tx.QueryRow(ctx, "SELECT "+strings.Join(checks, " OR ")).Scan(&populated); err != nil {
