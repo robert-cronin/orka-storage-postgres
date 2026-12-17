@@ -22,8 +22,8 @@ const (
 	// concurrent write.
 	defaultReceiptPruneBatch = 25
 	// receiptPrunePause separates the batches of one pass, so a backlog is
-	// removed at a bounded rate: one to two thousand receipts a second with
-	// the default batch, by how long the database takes over each.
+	// removed at a bounded rate: with the default batch, about 1,500
+	// receipts a second when the database takes 7 ms over each batch.
 	receiptPrunePause = 10 * time.Millisecond
 	// receiptPruneTimeout bounds one batch, so a batch that cannot finish
 	// does not keep a connection of the main pool.
