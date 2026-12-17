@@ -40,6 +40,23 @@ func (l *queryLog) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, data pgx.Trac
 	l.entries = append(l.entries, loggedQuery{sql: sql, rows: data.CommandTag.RowsAffected()})
 }
 
+// A transaction's first statements go out as a batch, with its BEGIN.
+
+func (l *queryLog) TraceBatchStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceBatchStartData) context.Context {
+	return ctx
+}
+
+func (l *queryLog) TraceBatchQuery(_ context.Context, _ *pgx.Conn, data pgx.TraceBatchQueryData) {
+	if data.Err != nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.entries = append(l.entries, loggedQuery{sql: data.SQL, rows: data.CommandTag.RowsAffected()})
+}
+
+func (l *queryLog) TraceBatchEnd(context.Context, *pgx.Conn, pgx.TraceBatchEndData) {}
+
 // take returns the row counts of the statements logged since the last call
 // whose text contains fragment, and clears the log.
 func (l *queryLog) take(fragment string) []int64 {

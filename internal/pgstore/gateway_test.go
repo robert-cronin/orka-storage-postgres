@@ -840,7 +840,7 @@ func TestGatewayEventsForTasks(t *testing.T) {
 	require.Len(t, events, 2)
 	require.Equal(t, other.ID, events[0].ID)
 	require.Equal(t, *single, events[1])
-	require.Len(t, log.take(), 3, "the BEGIN and the dataset row, one query for every key, and the COMMIT")
+	require.Len(t, log.take(), 2, "the BEGIN, the dataset row and one query for every key, and the COMMIT")
 
 	ctx := storagev1.WithTaskDataFence(t.Context(), fence)
 	events, err = store.ListGatewayEventsForTasks(ctx, keys[2:3])

@@ -50,19 +50,42 @@ var errRunAgain = errors.New("pgstore: run the transaction again")
 // transaction. A COMMIT that may have committed is never run again. Errors
 // are the contract's: see classify and classifyCommit.
 func (s *Store) inTx(ctx context.Context, pool *pgxpool.Pool, mode txMode, fn func(context.Context, pgx.Tx) error) error {
+	return s.inTxLed(ctx, pool, mode, nil, fn)
+}
+
+// errLeadUnprepared reports that a transaction's lead went out with its
+// first statement and the pipeline could not be prepared, so the server ran
+// neither.
+var errLeadUnprepared = errors.New("pgstore: the transaction's lead was not prepared")
+
+// inTxLed is inTx for a transaction that runs lead before its first
+// statement, if lead is not nil: see txLead and attemptTx. The lead goes out
+// with fn's first statement. A statement that cannot be prepared keeps the
+// whole pipeline from running, the lead included, so the transaction then
+// runs again with the lead sent on its own: the lead judges before fn's
+// statement is prepared, as if it had run first all along. Like errRunAgain,
+// that is not a conflict.
+func (s *Store) inTxLed(
+	ctx context.Context, pool *pgxpool.Pool, mode txMode, lead *txLead, fn func(context.Context, pgx.Tx) error,
+) error {
 	options := pgx.TxOptions{IsoLevel: pgx.Serializable, AccessMode: pgx.ReadWrite}
 	if mode == readOnly {
 		options.AccessMode = pgx.ReadOnly
 	}
 	delay := firstRetryDelay
-	ranAgain := false
+	ranAgain, alone := false, false
 	for attempt := 1; ; attempt++ {
-		err := attemptTx(ctx, pool, options, fn)
+		err := attemptTx(ctx, pool, options, lead, alone, fn)
 		if err == nil {
 			return nil
 		}
 		if errors.Is(err, errRunAgain) && !ranAgain {
 			ranAgain = true
+			attempt--
+			continue
+		}
+		if errors.Is(err, errLeadUnprepared) && !alone {
+			alone = true
 			attempt--
 			continue
 		}
@@ -90,16 +113,30 @@ func (s *Store) inTx(ctx context.Context, pool *pgxpool.Pool, mode txMode, fn fu
 }
 
 // attemptTx runs one attempt of a transaction. The transaction's BEGIN goes
-// out with its first statement, so it costs no round trip of its own.
-func attemptTx(ctx context.Context, pool *pgxpool.Pool, options pgx.TxOptions, fn func(context.Context, pgx.Tx) error) error {
+// out with its first statement, so it costs no round trip of its own, and so
+// does lead, if there is one, unless alone sends it first. The lead judges
+// the transaction before fn: what fails the lead is what the attempt
+// answers, whatever fn made of the failure of its statements, and a
+// transaction in which fn sent nothing sends the lead before it ends.
+func attemptTx(
+	ctx context.Context, pool *pgxpool.Pool, options pgx.TxOptions, lead *txLead, alone bool,
+	fn func(context.Context, pgx.Tx) error,
+) error {
 	conn, err := pool.Acquire(ctx)
 	if err != nil {
 		return err
 	}
 	// A connection released inside a transaction is closed, not reused.
 	defer conn.Release()
-	tx := &pipelinedTx{conn: conn.Conn(), options: options}
-	if err := fn(ctx, tx); err != nil {
+	tx := &pipelinedTx{conn: conn.Conn(), options: options, lead: lead, alone: alone}
+	err = fn(ctx, tx)
+	if leadErr := tx.settleLead(ctx); leadErr != nil {
+		err = leadErr
+		if tx.unprepared {
+			err = errLeadUnprepared
+		}
+	}
+	if err != nil {
 		rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackDeadline)
 		defer cancel()
 		_ = tx.Rollback(rollbackCtx)
