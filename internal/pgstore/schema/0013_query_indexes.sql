@@ -75,18 +75,8 @@ CREATE INDEX security_findings_canonical ON security_findings (namespace, duplic
 -- compares the same prefix alongside the whole path to use it.
 CREATE INDEX security_findings_file ON security_findings (namespace, repository_scan, left(file_path, 256));
 
--- A gateway event's retained user message is found by its message ID among
--- the messages gateway events wrote.
-CREATE INDEX session_messages_gateway_event ON session_messages (namespace, message_id)
-	WHERE source_type = 'gateway-event';
-
 -- A claim takes the first claimable event in arrival order. The next
 -- attempt time is carried so that events not yet due are passed over in the
 -- index.
 CREATE INDEX gateway_events_claimable ON gateway_events (received_at, id, next_attempt_at)
 	WHERE state IN ('Queued', 'Dispatching');
-
--- Events without a delivery are listed by state in expiry order: the
--- expired ones still owed a reply are few among all the expired.
-CREATE INDEX gateway_events_undelivered ON gateway_events (state, expires_at, received_at, id)
-	WHERE delivery_id = '';
