@@ -82,7 +82,7 @@ func TestOptionsAreValidated(t *testing.T) {
 }
 
 // The pools keep warm connections, the call limits follow the main pool's
-// size and leave half of it to interactive calls, receipts are pruned in
+// size, background calls get an eighth of it, receipts are pruned in
 // batches small enough for their predicate locks to stay narrow, and the
 // adapter's own metrics are off, unless the flags say otherwise.
 func TestPoolLimitAndMaintenanceDefaults(t *testing.T) {
