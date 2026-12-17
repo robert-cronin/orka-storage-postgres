@@ -407,7 +407,9 @@ func (s *Store) GetSessionCleanupCompletion(
 // HasSessionCleanupFenceForUID implements
 // storagev1.SessionCleanupPersistenceStore: a Session UID with a pending or
 // completed cleanup is fenced. Both are read from one snapshot, as a
-// completion replaces the intent in one commit.
+// completion replaces the intent in one commit. Each lookup names a
+// non-empty UID, which a cached plan needs to use the indexes of non-empty
+// UIDs.
 func (s *Store) HasSessionCleanupFenceForUID(ctx context.Context, sessionUID string) (bool, error) {
 	sessionUID = strings.TrimSpace(sessionUID)
 	if sessionUID == "" {
@@ -416,8 +418,9 @@ func (s *Store) HasSessionCleanupFenceForUID(ctx context.Context, sessionUID str
 	var fenced bool
 	err := s.read(ctx, "HasSessionCleanupFenceForUID", func(ctx context.Context, tx pgx.Tx) error {
 		if err := tx.QueryRow(ctx, `SELECT
-				EXISTS (SELECT 1 FROM session_cleanup_completions WHERE session_uid = $1) OR
-				EXISTS (SELECT 1 FROM session_cleanup_intents WHERE session_uid = $1)`, sessionUID).Scan(&fenced); err != nil {
+				EXISTS (SELECT 1 FROM session_cleanup_completions WHERE session_uid = $1 AND session_uid <> '') OR
+				EXISTS (SELECT 1 FROM session_cleanup_intents WHERE session_uid = $1 AND session_uid <> '')`,
+			sessionUID).Scan(&fenced); err != nil {
 			return fmt.Errorf("read the cleanup fence of session UID %q: %w", sessionUID, err)
 		}
 		return nil
@@ -680,12 +683,13 @@ func matchCleanupCompletion(ctx context.Context, tx pgx.Tx, namespace, name, ope
 
 // recordCleanupCompletion records the tombstone of intent's cleanup. A
 // tombstone of another operation for the Session, or of another Session for
-// its UID, is a conflict.
+// its UID, is a conflict. The UID lookup names a non-empty UID, which a
+// cached plan needs to use the index of non-empty UIDs.
 func recordCleanupCompletion(ctx context.Context, tx pgx.Tx, intent storagev1.SessionCleanupIntent, now time.Time) error {
 	if intent.SessionUID != "" {
 		var taken bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM session_cleanup_completions
-			WHERE session_uid = $1 AND (namespace, session_name) <> ($2, $3))`,
+			WHERE session_uid = $1 AND session_uid <> '' AND (namespace, session_name) <> ($2, $3))`,
 			intent.SessionUID, intent.Namespace, intent.SessionName).Scan(&taken); err != nil {
 			return fmt.Errorf("read the cleanup completion of session UID %q: %w", intent.SessionUID, err)
 		}
