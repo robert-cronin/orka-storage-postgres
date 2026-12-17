@@ -856,6 +856,13 @@ func listFindingsTx(ctx context.Context, tx pgx.Tx, f storagev1.FindingFilter) (
 			conditions = append(conditions, fmt.Sprintf("%s=$%d", v.column, len(args)))
 		}
 	}
+	if f.FilePath != "" {
+		// A path is unbounded text, so an index holds only its first
+		// characters. Equal paths have equal first characters: this condition
+		// keeps the same findings and lets that index find them. The path is
+		// the last of the filters, so it is the argument just added.
+		conditions = append(conditions, fmt.Sprintf("left(file_path, 256)=left($%d, 256)", len(args)))
+	}
 	if !f.IncludeDuplicates {
 		conditions = append(conditions, "duplicate_of=''")
 	}
