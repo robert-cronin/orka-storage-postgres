@@ -495,8 +495,8 @@ func transcriptSearchQuery(filter storagev1.TranscriptSearchFilter) (string, []a
 			) `)
 	}
 	query.WriteString(`SELECT message.id, message.message_id, message.session_name, message.role,
-			COALESCE(message.name, ''), message.content, message.created_at
-		FROM session_messages AS message
+			COALESCE(message.name, '') AS name, message.content, message.created_at
+		FROM ` + transcriptSearchSource + `
 		JOIN sessions AS session ON session.namespace = message.namespace AND session.name = message.session_name
 		WHERE message.namespace = $1 AND session.session_type <> $2 AND message.content <> ''`)
 	if bounded {
@@ -524,10 +524,36 @@ func transcriptSearchQuery(filter storagev1.TranscriptSearchFilter) (string, []a
 	if roles := compactStrings(filter.Roles); len(roles) > 0 {
 		query.WriteString(` AND message.role = ANY(` + arg(roles) + `::text[])`)
 	}
-	query.WriteString(` ORDER BY message.created_at DESC, message.id DESC LIMIT ` +
-		arg(boundedLimit(filter.Limit, defaultTranscriptLimit, maxTranscriptLimit)))
-	return query.String(), args
+	limit := arg(boundedLimit(filter.Limit, defaultTranscriptLimit, maxTranscriptLimit))
+	query.WriteString(` ORDER BY message.created_at DESC, message.id DESC LIMIT ` + limit)
+	if bounded || filter.SessionName != "" || len(compactStrings(filter.SessionNames)) > 0 {
+		return query.String(), args
+	}
+	// A search of the whole namespace reads every message of it to find the
+	// latest few that match. When the namespace's newest messages hold
+	// enough matches those are the result, since any other match is older,
+	// and finding them stops at the last of them. Only a search they do not
+	// satisfy goes on to read the rest.
+	every := query.String()
+	newest := strings.Replace(every, transcriptSearchSource, transcriptSearchNewest, 1)
+	return `WITH newest AS MATERIALIZED (` + newest + `)
+		SELECT id, message_id, session_name, role, name, content, created_at FROM (
+			SELECT * FROM newest WHERE (SELECT count(*) FROM newest) >= ` + limit + `
+			UNION ALL
+			SELECT * FROM (` + every + `) AS every WHERE (SELECT count(*) FROM newest) < ` + limit + `
+		) AS found
+		ORDER BY created_at DESC, id DESC`, args
 }
+
+const (
+	// transcriptSearchSource is the messages a search reads.
+	transcriptSearchSource = `session_messages AS message`
+	// transcriptSearchNewest is the newest messages of the namespace a
+	// search is of, in the order of its results, which is the order of the
+	// index that lists a namespace's messages.
+	transcriptSearchNewest = `(SELECT * FROM session_messages WHERE namespace = $1
+		ORDER BY created_at DESC, id DESC LIMIT 256) AS message`
+)
 
 // transcriptSearchTerms splits a query into terms at whitespace, keeping a
 // quoted phrase whole.
@@ -598,7 +624,8 @@ func boundedLimit(limit, def, maximum int) int {
 // differ when lowercasing changes a letter's byte width.
 func buildSnippet(content, term string, maxLen int) string {
 	content = strings.Join(strings.Fields(content), " ")
-	if maxLen <= 0 || len([]rune(content)) <= maxLen {
+	length := utf8.RuneCountInString(content)
+	if maxLen <= 0 || length <= maxLen {
 		return content
 	}
 	idx := -1
@@ -617,25 +644,37 @@ func buildSnippet(content, term string, maxLen int) string {
 			}
 		}
 	}
-	runes := []rune(content)
 	if idx < 0 {
-		return string(runes[:maxLen]) + "…"
+		return content[:runeOffset(content, maxLen)] + "…"
 	}
 	// strings.ToLower maps each rune to one rune, perhaps of another byte width,
 	// so the match starts at the same rune in content as in lowerContent.
 	center := utf8.RuneCountInString(lowerContent[:idx])
 	start := max(center-maxLen/3, 0)
 	end := start + maxLen
-	if end > len(runes) {
-		end = len(runes)
+	if end > length {
+		end = length
 		start = max(end-maxLen, 0)
 	}
-	snippet := string(runes[start:end])
+	from := runeOffset(content, start)
+	snippet := content[from : from+runeOffset(content[from:], end-start)]
 	if start > 0 {
 		snippet = "…" + snippet
 	}
-	if end < len(runes) {
+	if end < length {
 		snippet += "…"
 	}
 	return snippet
+}
+
+// runeOffset returns the offset in s of its rune at index, or the length of
+// s when it has no more than index runes.
+func runeOffset(s string, index int) int {
+	for offset := range s {
+		if index == 0 {
+			return offset
+		}
+		index--
+	}
+	return len(s)
 }
