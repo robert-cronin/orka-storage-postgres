@@ -345,7 +345,10 @@ func TestEachReadTakesItsConnectionFromItsPool(t *testing.T) {
 		},
 		"GetArtifact": func(store *pgstore.Store) func() error {
 			return func() error {
-				none := storagev1.ArtifactKey{Owner: storagev1.ArtifactOwner{Namespace: namespace, TaskName: taskName, TaskUID: "uid"}, Filename: "none"}
+				none := storagev1.ArtifactKey{
+					Owner:    storagev1.ArtifactOwner{Namespace: namespace, TaskName: taskName, TaskUID: "uid"},
+					Filename: "none",
+				}
 				if _, _, err := store.GetArtifact(ctx, none); !errors.Is(err, storagev1.ErrNotFound) {
 					return fmt.Errorf("read an artifact no one saved: %w", err)
 				}
