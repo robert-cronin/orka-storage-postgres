@@ -20,6 +20,13 @@ import (
 // measurements. Pull request state needs only the latest observation at asOf
 // plus historical merge evidence.
 //
+// The period's bounds are index conditions: a missing bound is the empty
+// string, below every orka_time, or "~", above every one, since an orka_time
+// starts with a digit. A report of a week therefore reads that week's Tasks
+// and observations, not the namespace's history up to asOf. The
+// observations of the period that belong to no Task are found by looking
+// each Task up once, not once for every observation of it.
+//
 // record_limit, when not NULL, is one more than the records the caller can
 // still take. Each kind's selection stops there, which leaves the caller
 // enough rows to refuse the selection as too large. Rows are a kind and its
@@ -29,7 +36,8 @@ import (
 const usageReportQuery = `WITH
 selection AS (
 	SELECT $1::text COLLATE "C" AS namespace, $2::text COLLATE "C" AS namespace_uid, $3::text COLLATE "C" AS as_of,
-		$4::text COLLATE "C" AS from_at, $5::text COLLATE "C" AS until_at, $6::text COLLATE "C" AS repository,
+		COALESCE($4::text COLLATE "C", '') AS from_at, COALESCE($5::text COLLATE "C", '~') AS until_at,
+		$6::text COLLATE "C" AS repository,
 		$7::text COLLATE "C" AS kind, $8::text COLLATE "C" AS model, $9::text COLLATE "C" AS work_id,
 		$10::bigint AS record_limit
 ),
@@ -38,7 +46,7 @@ candidate_works AS (
 	WHERE w.namespace = f.namespace AND w.started_at <= f.as_of
 		AND (f.namespace_uid IS NULL OR w.namespace_uid = f.namespace_uid)
 		AND (f.work_id = '' OR w.id = f.work_id)
-		AND (f.from_at IS NULL OR w.started_at >= f.from_at) AND (f.until_at IS NULL OR w.started_at < f.until_at)
+		AND w.started_at >= f.from_at AND w.started_at < f.until_at
 		AND (f.repository = '' OR w.repository = f.repository)
 		AND (f.kind = '' OR w.kind = f.kind)
 ),
@@ -69,25 +77,31 @@ selected_tasks AS (
 	LEFT JOIN usage_work_requests w ON w.namespace = t.namespace AND w.id = t.work_id AND w.namespace_uid = t.namespace_uid
 	WHERE f.work_id = '' AND t.namespace = f.namespace AND t.started_at <= f.as_of
 		AND (f.namespace_uid IS NULL OR t.namespace_uid = f.namespace_uid)
-		AND (f.from_at IS NULL OR t.started_at >= f.from_at) AND (f.until_at IS NULL OR t.started_at < f.until_at)
+		AND t.started_at >= f.from_at AND t.started_at < f.until_at
 		AND (f.repository = '' OR t.repository = f.repository)
 		AND (f.kind = '' OR COALESCE(w.kind, CASE WHEN t.pr_number > 0 THEN 'pull_request' ELSE '' END) = f.kind)
 		AND (f.model = '' OR EXISTS (SELECT 1 FROM usage_observations o
 			WHERE o.namespace = t.namespace AND o.task_uid = t.task_uid AND o.observed_at <= f.as_of
 				AND (f.namespace_uid IS NULL OR o.namespace_uid = f.namespace_uid) AND o.model = f.model))
 ),
+period_observations AS (
+	SELECT o.task_uid, o.namespace_uid, o.counter_id FROM usage_observations o, selection f
+	WHERE f.work_id = '' AND f.repository = '' AND f.kind = '' AND o.namespace = f.namespace AND o.observed_at <= f.as_of
+		AND (f.namespace_uid IS NULL OR o.namespace_uid = f.namespace_uid)
+		AND o.observed_at >= f.from_at AND o.observed_at < f.until_at
+		AND (f.model = '' OR o.model = f.model)
+),
 selected_counters AS (
 	SELECT o.counter_id FROM usage_observations o, selection f
 	WHERE o.namespace = f.namespace AND o.observed_at <= f.as_of AND o.task_uid IN (SELECT task_uid FROM selected_tasks)
 		AND (f.namespace_uid IS NULL OR o.namespace_uid = f.namespace_uid)
 	UNION
-	SELECT o.counter_id FROM usage_observations o, selection f
-	WHERE f.work_id = '' AND f.repository = '' AND f.kind = '' AND o.namespace = f.namespace AND o.observed_at <= f.as_of
-		AND (f.namespace_uid IS NULL OR o.namespace_uid = f.namespace_uid)
-		AND (f.from_at IS NULL OR o.observed_at >= f.from_at) AND (f.until_at IS NULL OR o.observed_at < f.until_at)
-		AND (f.model = '' OR o.model = f.model)
-		AND NOT EXISTS (SELECT 1 FROM usage_tasks t WHERE t.namespace = o.namespace AND t.task_uid = o.task_uid
-			AND t.started_at <= f.as_of AND t.namespace_uid = o.namespace_uid)
+	SELECT p.counter_id FROM period_observations p
+	WHERE (p.task_uid, p.namespace_uid) IN (
+		SELECT d.task_uid, d.namespace_uid
+		FROM (SELECT DISTINCT task_uid, namespace_uid FROM period_observations) d, selection f
+		WHERE NOT EXISTS (SELECT 1 FROM usage_tasks t WHERE t.namespace = f.namespace AND t.task_uid = d.task_uid
+			AND t.started_at <= f.as_of AND t.namespace_uid = d.namespace_uid))
 ),
 selected_observations AS MATERIALIZED (
 	SELECT o.* FROM usage_observations o, selection f

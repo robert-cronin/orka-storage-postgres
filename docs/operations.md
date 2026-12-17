@@ -217,3 +217,13 @@ server, where the service allows.
   Change them one at a time and watch
   `orka_storage_postgres_transaction_retries_total` against the write rate.
 - `max_connections` must cover every replica's pools, as above.
+
+`work_mem` (default 4MB, takes effect on a reload) bounds what one step of a
+statement keeps in memory before it writes to temporary files. Usage reports
+are the statements that cross it: a report collects the period's records
+before it totals them, and on a seeded namespace of 21,000 usage records the
+report of all time wrote about 25 MB to temporary files and the report of the
+last 7 days about 3 MB. `work_mem` of 32MB kept both in memory. Every
+connection may use that much for each such step, so size it against the pools
+and the server's memory, and watch `temp_bytes` in `pg_stat_database` to see
+whether reports still spill.
