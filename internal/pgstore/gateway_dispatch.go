@@ -18,26 +18,45 @@ import (
 // Session is free or held by the event's Task, that heads its Session's
 // queue, and whose Session has no other event with a Task in progress. Due
 // events are Queued ones that have not expired and Dispatching ones whose
-// lease has.
-const claimGatewayEventSQL = `WITH candidate AS (
+// lease has. The statement names its states rather than binding them, so
+// that a cached plan can still prove them against the partial index
+// gateway_events_claimable and read the claimable events in arrival order.
+var claimGatewayEventSQL = `WITH candidate AS (
 		SELECT e.namespace AS candidate_namespace, e.id AS candidate_id
 		FROM gateway_events AS e
 		JOIN sessions AS s ON s.namespace = e.namespace AND s.name = e.session_name
 		WHERE ($1 = '' OR e.namespace = $1) AND e.next_attempt_at <= $2 AND e.session_name <> ''
-			AND ((e.state = $5 AND e.expires_at > $2) OR (e.state = $6 AND (e.claim_until IS NULL OR e.claim_until <= $2)))
+			AND ((e.state = ` + gatewayQueuedSQL + ` AND e.expires_at > $2)
+				OR (e.state = ` + gatewayDispatchingSQL + ` AND (e.claim_until IS NULL OR e.claim_until <= $2)))
 			AND (s.active_task = '' OR (s.active_task = e.task_name AND s.active_task_uid = e.task_uid))
 			AND NOT EXISTS (SELECT 1 FROM gateway_events AS earlier
 				WHERE earlier.namespace = e.namespace AND earlier.session_name = e.session_name
 					AND earlier.transcript_order > 0 AND earlier.transcript_order < e.transcript_order
-					AND earlier.state = ANY($7))
+					AND earlier.state IN (` + sqlStringList(gatewayPendingStates) + `))
 			AND NOT EXISTS (SELECT 1 FROM gateway_events AS active
 				WHERE active.namespace = e.namespace AND active.session_name = e.session_name
-					AND active.id <> e.id AND active.state = $8)
+					AND active.id <> e.id AND active.state = ` + gatewayTaskCreatedSQL + `)
 		ORDER BY e.received_at, e.id LIMIT 1)
-	UPDATE gateway_events SET state = $6, claim_owner = $3, claim_until = $4, attempt_count = attempt_count + 1,
-		updated_at = $2
+	UPDATE gateway_events SET state = ` + gatewayDispatchingSQL + `, claim_owner = $3, claim_until = $4,
+		attempt_count = attempt_count + 1, updated_at = $2
 	FROM candidate WHERE namespace = candidate.candidate_namespace AND id = candidate.candidate_id
 	RETURNING ` + gatewayEventColumns
+
+// The states a claim names, as SQL string literals.
+const (
+	gatewayQueuedSQL      = `'` + string(storagev1.GatewayEventQueued) + `'`
+	gatewayDispatchingSQL = `'` + string(storagev1.GatewayEventDispatching) + `'`
+	gatewayTaskCreatedSQL = `'` + string(storagev1.GatewayEventTaskCreated) + `'`
+)
+
+// sqlStringList is values as a comma-separated list of SQL string literals.
+func sqlStringList(values []string) string {
+	literals := make([]string, len(values))
+	for i, value := range values {
+		literals[i] = `'` + strings.ReplaceAll(value, `'`, `''`) + `'`
+	}
+	return strings.Join(literals, ", ")
+}
 
 // requireClaim refuses a claim or renewal without an owner and a positive
 // lease.
@@ -70,9 +89,7 @@ func (s *Store) ClaimNextGatewayEvent(
 			if err != nil {
 				return nil, err
 			}
-			event, err := scanGatewayEvent(tx.QueryRow(ctx, claimGatewayEventSQL, namespace, at, owner, until,
-				string(storagev1.GatewayEventQueued), string(storagev1.GatewayEventDispatching), gatewayPendingStates,
-				string(storagev1.GatewayEventTaskCreated)))
+			event, err := scanGatewayEvent(tx.QueryRow(ctx, claimGatewayEventSQL, namespace, at, owner, until))
 			if errors.Is(err, pgx.ErrNoRows) {
 				return nil, storagev1.ErrNotFound
 			}
