@@ -27,10 +27,10 @@ production server will do.
   for operators and monitoring.
 - **Reads have their own pool.** Lists, searches, reports, results and
   lookups, which are what a dashboard and the controller's own queries make,
-  take their connection from the read pool. Under load every connection of the main pool
-  is in a write's transaction and each call waits its turn for one; a read
-  that shares the pool waits in the same queue, and a slow report that shares
-  it holds a connection the writes are waiting for.
+  take their connection from the read pool. Under load every connection of
+  the main pool is in a write's transaction and each call waits its turn for
+  one; a read that shares the pool waits in the same queue, and a slow report
+  that shares it holds a connection the writes are waiting for.
 - **Three kinds of read stay on the main pool**: the Task data fence and Task
   Job authority reads Orka makes before each fenced write, which arrive at
   the rate of the writes and would bring the writers' queue to the read pool
@@ -42,7 +42,12 @@ production server will do.
   over long periods, need more of them. Raise `--read-max-conns` when
   `orka_storage_postgres_pool_empty_acquire_wait_seconds_total{pool="read"}`
   grows. A read pool does not make a read's own statement faster: a report
-  that takes 100 ms on a busy server still does.
+  that takes 100 ms on a busy server still does. In one test on a shared
+  machine with 64 writers and 8 readers, 10 pairs of runs with and without
+  the read pool, it halved the median read and left the write rate and the
+  p99 of all reads, which the reports set, about the same. With 32 readers
+  that never paused, 8 connections were all in use and reads waited as long
+  as they did without the pool.
 - **More connections are not more throughput.** Every connection in use is a
   concurrent `SERIALIZABLE` transaction, and concurrent transactions that
   touch the same rows fail and run again. In one sweep of the concurrent Task
