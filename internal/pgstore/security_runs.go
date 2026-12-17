@@ -153,60 +153,97 @@ func (s *Store) GetScanRun(ctx context.Context, namespace, id string) (*storagev
 	return &value, nil
 }
 
+// ListScanRuns implements storagev1.SecurityStore: the most recently admitted
+// run first, a page after the cursor's admission. A run does not carry its
+// admission sequence, so a page reads it as a trailing column.
 func (s *Store) ListScanRuns(
 	ctx context.Context,
 	namespace, repositoryScan string,
 	limit int,
 	cursor string,
 ) ([]storagev1.ScanRun, string, error) {
-	offset, err := parseOffsetCursor(cursor)
+	before, err := decodeScanRunCursor(cursor)
 	if err != nil {
 		return nil, "", err
 	}
 	if limit <= 0 {
 		limit = 20
 	}
-	values, err := s.listScanRuns(ctx, namespace, repositoryScan, "", limit, offset)
+	query := `SELECT ` + scanRunColumns + `, admission_seq FROM security_scan_runs
+		WHERE namespace=$1 AND repository_scan=$2`
+	args := []any{namespace, repositoryScan, limit}
+	if before > 0 {
+		query += ` AND admission_seq < $4`
+		args = append(args, before)
+	}
+	query += ` ORDER BY admission_seq DESC LIMIT $3`
+	var values []storagev1.ScanRun
+	var last int64
+	err = s.read(ctx, "ListScanRuns", func(ctx context.Context, tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, query, args...)
+		if err != nil {
+			return fmt.Errorf("list scan runs: %w", err)
+		}
+		defer rows.Close()
+		values = nil
+		row := trailingColumns{row: rows, more: []any{&last}}
+		for rows.Next() {
+			v, err := scanRun(row)
+			if err != nil {
+				return err
+			}
+			if values == nil {
+				values = make([]storagev1.ScanRun, 0, min(limit, maxPagePresize))
+			}
+			values = append(values, v)
+		}
+		return rows.Err()
+	})
 	if err != nil {
 		return nil, "", err
 	}
-	next := ""
-	if len(values) == limit {
-		next = strconv.FormatInt(offset+int64(len(values)), 10)
+	if len(values) < limit {
+		return values, "", nil
 	}
-	return values, next, nil
+	return values, encodeKeysetCursor(strconv.FormatInt(last, 10), ""), nil
+}
+
+// decodeScanRunCursor returns the admission sequence a page of scan runs
+// starts before, or 0 for the first page.
+func decodeScanRunCursor(cursor string) (int64, error) {
+	if cursor == "" {
+		return 0, nil
+	}
+	sequence, rest, err := decodeCursorParts(cursor)
+	if err != nil {
+		return 0, err
+	}
+	before, err := strconv.ParseInt(sequence, 10, 64)
+	if err != nil || before < 1 || rest != "" {
+		return 0, invalidCursor()
+	}
+	return before, nil
 }
 
 func (s *Store) ListActiveScanRuns(ctx context.Context, namespace, repositoryScan string) ([]storagev1.ScanRun, error) {
-	return s.listScanRuns(ctx, namespace, repositoryScan, `phase IN ('pending','running')`, 0, 0)
+	return s.listScanRuns(ctx, namespace, repositoryScan, `phase IN ('pending','running')`)
 }
 
 func (s *Store) ListScanRunsPendingCancellation(
 	ctx context.Context,
 	namespace, repositoryScan string,
 ) ([]storagev1.ScanRun, error) {
-	return s.listScanRuns(ctx, namespace, repositoryScan, `cancellation_pending`, 0, 0)
+	return s.listScanRuns(ctx, namespace, repositoryScan, `cancellation_pending`)
 }
 
-func (s *Store) listScanRuns(
-	ctx context.Context,
-	namespace, repositoryScan, predicate string,
-	limit int,
-	offset int64,
-) ([]storagev1.ScanRun, error) {
-	query := `SELECT ` + scanRunColumns + ` FROM security_scan_runs WHERE namespace=$1 AND repository_scan=$2`
-	if predicate != "" {
-		query += ` AND ` + predicate
-	}
-	query += ` ORDER BY admission_seq DESC`
-	args := []any{namespace, repositoryScan}
-	if limit > 0 {
-		args = append(args, limit, offset)
-		query += ` LIMIT $3 OFFSET $4`
-	}
+// listScanRuns reads every run of a RepositoryScan that predicate holds
+// for, the most recently admitted first.
+func (s *Store) listScanRuns(ctx context.Context, namespace, repositoryScan, predicate string) ([]storagev1.ScanRun, error) {
+	query := `SELECT ` + scanRunColumns + ` FROM security_scan_runs WHERE namespace=$1 AND repository_scan=$2 AND ` +
+		predicate + ` ORDER BY admission_seq DESC`
 	var values []storagev1.ScanRun
 	err := s.read(ctx, "ListScanRuns", func(ctx context.Context, tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, query, args...)
+		rows, err := tx.Query(ctx, query, namespace, repositoryScan)
 		if err != nil {
 			return fmt.Errorf("list scan runs: %w", err)
 		}

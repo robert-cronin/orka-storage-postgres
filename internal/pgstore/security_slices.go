@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -160,11 +159,13 @@ func (s *Store) GetReviewSlice(ctx context.Context, namespace, repositoryScan, i
 	return &value, nil
 }
 
+// ListReviewSlices implements storagev1.SecurityStore: most recently updated
+// first, then by ID descending, a page after the cursor's update time and ID.
 func (s *Store) ListReviewSlices(
 	ctx context.Context,
 	filter storagev1.ReviewSliceFilter,
 ) ([]storagev1.ReviewSlice, string, error) {
-	offset, err := parseOffsetCursor(filter.Cursor)
+	after, err := decodePageCursor(filter.Cursor, 1)
 	if err != nil {
 		return nil, "", err
 	}
@@ -182,8 +183,12 @@ func (s *Store) ListReviewSlices(
 		args = append(args, filter.LastScanRunID)
 		query += fmt.Sprintf(` AND last_scan_run_id=$%d`, len(args))
 	}
-	args = append(args, limit, offset)
-	query += fmt.Sprintf(` ORDER BY updated_at DESC,id DESC LIMIT $%d OFFSET $%d`, len(args)-1, len(args))
+	if after != nil {
+		args = append(args, after.at, after.ties[0])
+		query += fmt.Sprintf(` AND (updated_at,id) < ($%d,$%d)`, len(args)-1, len(args))
+	}
+	args = append(args, limit)
+	query += fmt.Sprintf(` ORDER BY updated_at DESC,id DESC LIMIT $%d`, len(args))
 	var values []storagev1.ReviewSlice
 	err = s.read(ctx, "ListReviewSlices", func(ctx context.Context, tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, query, args...)
@@ -197,6 +202,9 @@ func (s *Store) ListReviewSlices(
 			if err != nil {
 				return err
 			}
+			if values == nil {
+				values = make([]storagev1.ReviewSlice, 0, min(limit, maxPagePresize))
+			}
 			values = append(values, v)
 		}
 		return rows.Err()
@@ -204,9 +212,13 @@ func (s *Store) ListReviewSlices(
 	if err != nil {
 		return nil, "", err
 	}
-	next := ""
-	if len(values) == limit {
-		next = strconv.FormatInt(offset+int64(len(values)), 10)
+	if len(values) < limit {
+		return values, "", nil
+	}
+	last := &values[limit-1]
+	next, err := encodePageCursor(last.UpdatedAt, last.ID)
+	if err != nil {
+		return nil, "", err
 	}
 	return values, next, nil
 }
