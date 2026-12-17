@@ -43,6 +43,7 @@ package pgstore_test
 //	ORKA_PERF_EXPLAIN             1 makes TestPerfDashboard print every read's plans
 //	ORKA_PERF_CONCURRENCY         goroutines running Task lifecycles, a comma list of levels (default 64)
 //	ORKA_PERF_MAXCONNS            main pool size (default 16)
+//	ORKA_PERF_READ_MAXCONNS       read pool size; 0 serves every read from the main pool (default 8)
 //	ORKA_PERF_DURATION            the measured window of each concurrency level (default 10s)
 //	ORKA_PERF_NAMESPACES          namespaces the concurrent Tasks share (default 4)
 //	ORKA_PERF_FENCE_READS         share of a worker's fenced writes that resolve and check the Task data
@@ -130,6 +131,7 @@ type perfConfig struct {
 	explain        bool
 	concurrency    []int
 	maxConns       int32
+	readConns      int32
 	duration       time.Duration
 	namespaces     int
 	fenceReads     float64
@@ -168,6 +170,7 @@ func perfLoadConfig(t *testing.T) perfConfig {
 		reads:          perfEnvParts("ORKA_PERF_READS"),
 		explain:        os.Getenv("ORKA_PERF_EXPLAIN") == "1",
 		maxConns:       int32(perfEnvInt(t, "ORKA_PERF_MAXCONNS", 16)),
+		readConns:      8,
 		duration:       perfEnvDuration(t, "ORKA_PERF_DURATION", 10*time.Second),
 		namespaces:     perfEnvInt(t, "ORKA_PERF_NAMESPACES", 4),
 		fenceReads:     perfEnvFloat(t, "ORKA_PERF_FENCE_READS", 1),
@@ -181,6 +184,14 @@ func perfLoadConfig(t *testing.T) perfConfig {
 	}
 	if cfg.duration == 0 {
 		t.Fatalf("ORKA_PERF_DURATION must be positive")
+	}
+	// Zero is a size the read pool may have: none.
+	if raw := os.Getenv("ORKA_PERF_READ_MAXCONNS"); raw != "" {
+		n, err := strconv.ParseInt(raw, 10, 32)
+		if err != nil || n < 0 {
+			t.Fatalf("ORKA_PERF_READ_MAXCONNS %q is not a non-negative integer", raw)
+		}
+		cfg.readConns = int32(n)
 	}
 	if cfg.fenceReads < 0 || cfg.fenceReads > 1 {
 		t.Fatalf("ORKA_PERF_FENCE_READS must be between 0 and 1")
@@ -401,23 +412,45 @@ var perfRunID = func() string {
 	return hex.EncodeToString(b[:])
 }()
 
-// perfOpenStore opens a provider over schema whose main pool holds maxConns
-// connections, named appName in pg_stat_activity and traced by capture.
+// perfPools are the pools of a provider the harness opened: read is main
+// when the provider has no read pool.
+type perfPools struct {
+	main, read *pgxpool.Pool
+}
+
+// each returns the pools, each once.
+func (p perfPools) each() []*pgxpool.Pool {
+	if p.read == p.main {
+		return []*pgxpool.Pool{p.main}
+	}
+	return []*pgxpool.Pool{p.main, p.read}
+}
+
+// perfOpenStore opens a provider over schema as the adapter does: a main
+// pool of maxConns connections, a read pool of readConns unless that is
+// zero, and a control pool, all named appName in pg_stat_activity and traced
+// by capture.
 func perfOpenStore(
-	t *testing.T, dsn, schema string, maxConns int32, appName string, capture *perfCapture, more ...func(*pgxpool.Config),
-) (*pgstore.Store, *pgxpool.Pool) {
+	t *testing.T, dsn, schema string, maxConns, readConns int32, appName string, capture *perfCapture,
+	more ...func(*pgxpool.Config),
+) (*pgstore.Store, perfPools) {
 	t.Helper()
 	configure := append([]func(*pgxpool.Config){func(config *pgxpool.Config) {
 		config.ConnConfig.RuntimeParams["application_name"] = appName
 		config.ConnConfig.Tracer = capture
 	}}, more...)
-	main := pgtest.Pool(t, dsn, schema, maxConns, configure...)
-	control := pgtest.Pool(t, dsn, schema, 2, configure...)
-	store, err := pgstore.New(pgstore.Config{Main: main, Control: control})
+	pools := perfPools{main: pgtest.Pool(t, dsn, schema, maxConns, configure...)}
+	pools.read = pools.main
+	config := pgstore.Config{Main: pools.main, Control: pgtest.Pool(t, dsn, schema, 2, configure...)}
+	if readConns > 0 {
+		pools.read = pgtest.Pool(t, dsn, schema, readConns, configure...)
+		config.Read = pools.read
+	}
+	store, err := pgstore.New(config)
 	if err != nil {
 		t.Fatalf("open the provider: %v", err)
 	}
-	return store, main
+	return store, pools
 }
 
 // perfDropSchema drops a schema this harness created.
@@ -460,7 +493,7 @@ func perfReadMeta(t *testing.T, conn *pgx.Conn, schema string) (bool, perfSeedMe
 
 // perfEmptyDataset migrates a new schema, dropped when the test ends, and
 // opens a provider over it under a controller epoch.
-func perfEmptyDataset(t *testing.T, maxConns int32, randomOpIDs bool) *perfDataset {
+func perfEmptyDataset(t *testing.T, maxConns, readConns int32, randomOpIDs bool) *perfDataset {
 	t.Helper()
 	dsn := pgtest.DSN(t)
 	schema := perfSchemaPrefix + "empty_" + perfRunID + "_" + strconv.FormatInt(time.Now().UnixNano()%1e6, 10)
@@ -468,15 +501,17 @@ func perfEmptyDataset(t *testing.T, maxConns int32, randomOpIDs bool) *perfDatas
 	if err := pgstore.Migrate(t.Context(), pgtest.Conn(t, dsn), schema); err != nil {
 		t.Fatalf("migrate %s: %v", schema, err)
 	}
-	return perfOpenDataset(t, dsn, schema, maxConns, perfSizes{}, randomOpIDs)
+	return perfOpenDataset(t, dsn, schema, maxConns, readConns, perfSizes{}, randomOpIDs)
 }
 
 // perfOpenDataset opens a provider over a migrated schema and holds its
 // controller epoch.
-func perfOpenDataset(t *testing.T, dsn, schema string, maxConns int32, sizes perfSizes, randomOpIDs bool) *perfDataset {
+func perfOpenDataset(
+	t *testing.T, dsn, schema string, maxConns, readConns int32, sizes perfSizes, randomOpIDs bool,
+) *perfDataset {
 	t.Helper()
 	d := &perfDataset{dsn: dsn, schema: schema, sizes: sizes, capture: perfNewCapture()}
-	d.store, _ = perfOpenStore(t, dsn, schema, maxConns, "orka-perf-"+perfRunID, d.capture)
+	d.store, _ = perfOpenStore(t, dsn, schema, maxConns, readConns, "orka-perf-"+perfRunID, d.capture)
 	d.writer = perfNewWriter(t, d.store, perfLiveOperationIDs(randomOpIDs))
 	return d
 }
@@ -516,12 +551,18 @@ func perfSeededDataset(t *testing.T, cfg perfConfig) *perfDataset {
 	if !cfg.keep {
 		t.Cleanup(func() { perfDropSchema(t, dsn, schema) })
 	}
-	if !reusable {
-		if err := pgstore.Migrate(t.Context(), pgtest.Conn(t, dsn), schema); err != nil {
-			t.Fatalf("migrate %s: %v", schema, err)
+	// A kept schema was migrated by the build that seeded it. Migrating it
+	// again applies the schema files this build has added and refuses a schema
+	// whose applied files differ from this build's, which would otherwise be
+	// measured without the indexes this build's statements were written for.
+	if err := pgstore.Migrate(t.Context(), pgtest.Conn(t, dsn), schema); err != nil {
+		if reusable {
+			t.Fatalf("this build cannot use the kept schema %s: %v\ndrop it, or name another with ORKA_PERF_SCHEMA, to seed"+
+				" one this build migrates", schema, err)
 		}
+		t.Fatalf("migrate %s: %v", schema, err)
 	}
-	d := perfOpenDataset(t, dsn, schema, cfg.maxConns, sizes, cfg.randomOpIDs)
+	d := perfOpenDataset(t, dsn, schema, cfg.maxConns, cfg.readConns, sizes, cfg.randomOpIDs)
 	if reusable {
 		d.meta, d.reused = meta, true
 		t.Logf("reusing schema %s, seeded %s in %s", schema, meta.SeededAt.Format(time.RFC3339), meta.SeedTime)
@@ -649,9 +690,13 @@ func (k perfCallKind) String() string {
 // workers merge theirs when they finish.
 type perfRecorder struct {
 	samples map[string][]time.Duration
-	kinds   map[string]perfCallKind
-	failed  map[string]int
-	resent  map[string]int
+	// waits holds, for the names timed with timeAcquires, how long each
+	// sampled call waited for a connection: waits[name][i] is part of
+	// samples[name][i].
+	waits  map[string][]time.Duration
+	kinds  map[string]perfCallKind
+	failed map[string]int
+	resent map[string]int
 	// refused counts the calls a cleanup in the namespace refused with
 	// ErrTaskDataCleanupChanged: the caller resolves its fence and calls again.
 	refused  map[string]int
@@ -665,8 +710,9 @@ type perfRecorder struct {
 }
 
 func perfNewRecorder() *perfRecorder {
-	return &perfRecorder{samples: map[string][]time.Duration{}, kinds: map[string]perfCallKind{}, failed: map[string]int{},
-		resent: map[string]int{}, refused: map[string]int{}, firstErr: map[string]error{}}
+	return &perfRecorder{samples: map[string][]time.Duration{}, waits: map[string][]time.Duration{},
+		kinds: map[string]perfCallKind{}, failed: map[string]int{}, resent: map[string]int{}, refused: map[string]int{},
+		firstErr: map[string]error{}}
 }
 
 func (r *perfRecorder) seen(name string, kind perfCallKind) {
@@ -711,10 +757,43 @@ func (r *perfRecorder) time(kind perfCallKind, name string, fn func() error) err
 	return nil
 }
 
+// timeAcquires is time for a call that takes the context fn gives it to the
+// provider: it also records how long the call waited for a connection, over
+// every attempt of its transaction, which the pools' tracer measures.
+func (r *perfRecorder) timeAcquires(
+	ctx context.Context, kind perfCallKind, name string, fn func(ctx context.Context) error,
+) error {
+	acquire := &perfAcquire{}
+	err := r.time(kind, name, func() error { return fn(context.WithValue(ctx, perfAcquireKey{}, acquire)) })
+	if err == nil {
+		r.waits[name] = append(r.waits[name], acquire.waited)
+	}
+	return err
+}
+
+// split returns, for the calls of the names timed with timeAcquires, or of
+// name alone when it is not empty, how long each waited for a connection
+// and how long it took after that.
+func (r *perfRecorder) split(name string) (waits, rest []time.Duration) {
+	for _, each := range r.order {
+		if name != "" && each != name {
+			continue
+		}
+		for i, wait := range r.waits[each] {
+			waits = append(waits, wait)
+			rest = append(rest, r.samples[each][i]-wait)
+		}
+	}
+	return waits, rest
+}
+
 func (r *perfRecorder) merge(other *perfRecorder) {
 	for _, name := range other.order {
 		r.seen(name, other.kinds[name])
 		r.samples[name] = append(r.samples[name], other.samples[name]...)
+		if waits := other.waits[name]; len(waits) > 0 {
+			r.waits[name] = append(r.waits[name], waits...)
+		}
 		r.failed[name] += other.failed[name]
 		r.resent[name] += other.resent[name]
 		r.refused[name] += other.refused[name]
@@ -817,7 +896,8 @@ var (
 			"acquires,acquires_waited_pct,mean_acquire_ms,reads_per_s,reads,failed_reads,read_p50_ms,read_p95_ms,read_p99_ms," +
 			"idle_read_p50_ms,idle_read_p95_ms,idle_read_p99_ms"}
 	perfMixedReadCSV = &perfCSVTable{name: "mixed_read",
-		columns: "scale,goroutines,readers,read,n,failed,p50_ms,p95_ms,p99_ms,max_ms,idle_n,idle_p50_ms,idle_p95_ms"}
+		columns: "scale,goroutines,readers,read,n,failed,p50_ms,p95_ms,p99_ms,max_ms,idle_n,idle_p50_ms,idle_p95_ms," +
+			"wait_p50_ms,wait_p95_ms,wait_p99_ms,after_wait_p50_ms,after_wait_p95_ms,after_wait_p99_ms"}
 	perfExplainCSV = &perfCSVTable{name: "explain", columns: "title,statement,execution_ms,generic_plan"}
 )
 
@@ -1457,7 +1537,7 @@ func perfSeed(t *testing.T, d *perfDataset, cfg perfConfig) perfSeedMeta {
 	// commits do not wait for the WAL flush unless asked to: a seed that stops
 	// halfway is seeded again, so nothing depends on each commit lasting.
 	capture := perfNewCapture()
-	store, _ := perfOpenStore(t, d.dsn, d.schema, int32(cfg.seedWorkers), "orka-perf-seed-"+perfRunID, capture,
+	store, _ := perfOpenStore(t, d.dsn, d.schema, int32(cfg.seedWorkers), 0, "orka-perf-seed-"+perfRunID, capture,
 		func(config *pgxpool.Config) {
 			if !cfg.seedSync {
 				config.ConnConfig.RuntimeParams["synchronous_commit"] = "off"
@@ -2108,6 +2188,32 @@ func (c *perfCapture) TraceBatchQuery(ctx context.Context, _ *pgx.Conn, data pgx
 }
 
 func (c *perfCapture) TraceBatchEnd(context.Context, *pgx.Conn, pgx.TraceBatchEndData) {}
+
+// perfAcquire is how long one call waited for connections. The tracer adds
+// each acquire of a context that carries one, in the call's own goroutine.
+type perfAcquire struct{ waited time.Duration }
+
+type (
+	perfAcquireKey      struct{}
+	perfAcquireStartKey struct{}
+)
+
+// TraceAcquireStart and TraceAcquireEnd make perfCapture a pgxpool
+// AcquireTracer: they time the acquires of the calls that ask for it.
+func (c *perfCapture) TraceAcquireStart(ctx context.Context, _ *pgxpool.Pool, _ pgxpool.TraceAcquireStartData) context.Context {
+	if ctx.Value(perfAcquireKey{}) == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, perfAcquireStartKey{}, time.Now())
+}
+
+func (c *perfCapture) TraceAcquireEnd(ctx context.Context, _ *pgxpool.Pool, _ pgxpool.TraceAcquireEndData) {
+	if acquire, ok := ctx.Value(perfAcquireKey{}).(*perfAcquire); ok {
+		if start, ok := ctx.Value(perfAcquireStartKey{}).(time.Time); ok {
+			acquire.waited += time.Since(start)
+		}
+	}
+}
 
 // failureTables renders the failures counted so far, by call and by
 // statement and reason, most frequent first.
@@ -3123,13 +3229,41 @@ type perfReaders struct {
 	n     int
 }
 
-// warm makes every read warmup times on each connection of pool, the main
-// pool of the Store the reads go through, so that no read in a window is the
-// first to prepare its statements on a connection, or one of the first few,
-// which PostgreSQL plans for their arguments. It holds every connection but
-// one, which the reads then use.
-func (r *perfReaders) warm(t *testing.T, pool *pgxpool.Pool, warmup int) {
+// warm makes every read warmup times on each connection of the pool that
+// serves it, so that no read in a window is the first to prepare its
+// statements on a connection, or one of the first few, which PostgreSQL
+// plans for their arguments. It learns which of pools serves a read from
+// the pools' acquire counts around one call of it, while nothing else uses
+// them.
+func (r *perfReaders) warm(t *testing.T, pools []*pgxpool.Pool, warmup int) {
 	t.Helper()
+	served := make([][]perfRead, len(pools))
+	for _, read := range r.reads {
+		before := make([]int64, len(pools))
+		for i, pool := range pools {
+			before[i] = pool.Stat().AcquireCount()
+		}
+		if _, err := read.run(t.Context()); err != nil {
+			t.Fatalf("%s: %v", read.name, err)
+		}
+		for i, pool := range pools {
+			if pool.Stat().AcquireCount() > before[i] {
+				served[i] = append(served[i], read)
+			}
+		}
+	}
+	for i, pool := range pools {
+		perfWarmPool(t, pool, served[i], warmup)
+	}
+}
+
+// perfWarmPool makes each of reads warmup times on every connection of
+// pool. It holds every connection but one, which the reads then use.
+func perfWarmPool(t *testing.T, pool *pgxpool.Pool, reads []perfRead, warmup int) {
+	t.Helper()
+	if len(reads) == 0 {
+		return
+	}
 	ctx := t.Context()
 	held := make([]*pgxpool.Conn, pool.Config().MaxConns)
 	defer func() {
@@ -3142,14 +3276,14 @@ func (r *perfReaders) warm(t *testing.T, pool *pgxpool.Pool, warmup int) {
 	for i := range held {
 		conn, err := pool.Acquire(ctx)
 		if err != nil {
-			t.Fatalf("hold the main pool: %v", err)
+			t.Fatalf("hold the pool: %v", err)
 		}
 		held[i] = conn
 	}
 	for i := range held {
 		held[i].Release()
 		held[i] = nil
-		for _, read := range r.reads {
+		for _, read := range reads {
 			for range warmup {
 				if _, err := read.run(ctx); err != nil {
 					t.Fatalf("%s: %v", read.name, err)
@@ -3158,7 +3292,7 @@ func (r *perfReaders) warm(t *testing.T, pool *pgxpool.Pool, warmup int) {
 		}
 		conn, err := pool.Acquire(ctx)
 		if err != nil {
-			t.Fatalf("hold the main pool: %v", err)
+			t.Fatalf("hold the pool: %v", err)
 		}
 		held[i] = conn
 	}
@@ -3180,7 +3314,7 @@ func (r *perfReaders) run(ctx context.Context, until time.Time) *perfRecorder {
 			first := reader * len(r.reads) / r.n
 			for i := first; ctx.Err() == nil && time.Now().Before(until); i++ {
 				read := r.reads[i%len(r.reads)]
-				_ = rec.time(perfReadCall, read.name, func() error {
+				_ = rec.timeAcquires(ctx, perfReadCall, read.name, func(ctx context.Context) error {
 					callCtx, cancel := context.WithTimeout(ctx, perfCallTimeout)
 					defer cancel()
 					_, err := read.run(callCtx)
@@ -3263,7 +3397,7 @@ func perfRunLevels(t *testing.T, test string, mixed bool) {
 	}
 	var d *perfDataset
 	if cfg.empty {
-		d = perfEmptyDataset(t, 2, cfg.randomOpIDs)
+		d = perfEmptyDataset(t, 2, 0, cfg.randomOpIDs)
 	} else {
 		d = perfSeededDataset(t, cfg)
 	}
@@ -3271,8 +3405,9 @@ func perfRunLevels(t *testing.T, test string, mixed bool) {
 	if err := perfConn(t, d).QueryRow(t.Context(), `SELECT current_setting('max_connections')::int`).Scan(&maxConnections); err != nil {
 		t.Fatalf("read max_connections: %v", err)
 	}
-	if int(cfg.maxConns)+16 > maxConnections {
-		t.Fatalf("a main pool of %d does not fit the server's max_connections of %d", cfg.maxConns, maxConnections)
+	if int(cfg.maxConns+cfg.readConns)+16 > maxConnections {
+		t.Fatalf("a main pool of %d and a read pool of %d do not fit the server's max_connections of %d", cfg.maxConns,
+			cfg.readConns, maxConnections)
 	}
 	lc := cfg.lifecycle()
 	var results []perfLevelResult
@@ -3330,19 +3465,22 @@ func perfRunLevel(
 	level := fmt.Sprintf("%c%d", test[0], goroutines)
 	appName := fmt.Sprintf("orka-perf-%s-%s", perfRunID, level)
 	capture := perfNewCapture()
-	store, pool := perfOpenStore(t, d.dsn, d.schema, cfg.maxConns, appName, capture)
+	store, pools := perfOpenStore(t, d.dsn, d.schema, cfg.maxConns, cfg.readConns, appName, capture)
+	pool := pools.main
 	w := perfNewWriter(t, store, perfLiveOperationIDs(cfg.randomOpIDs))
-	// Open the pool's connections before the clock starts.
-	warm := make([]*pgxpool.Conn, 0, cfg.maxConns)
-	for range cfg.maxConns {
-		conn, err := pool.Acquire(t.Context())
-		if err != nil {
-			t.Fatalf("open the main pool: %v", err)
+	// Open the pools' connections before the clock starts.
+	for _, pool := range pools.each() {
+		warm := make([]*pgxpool.Conn, 0, pool.Config().MaxConns)
+		for range pool.Config().MaxConns {
+			conn, err := pool.Acquire(t.Context())
+			if err != nil {
+				t.Fatalf("open the pool: %v", err)
+			}
+			warm = append(warm, conn)
 		}
-		warm = append(warm, conn)
-	}
-	for _, conn := range warm {
-		conn.Release()
+		for _, conn := range warm {
+			conn.Release()
+		}
 	}
 
 	namespaces := make([]string, cfg.namespaces)
@@ -3356,12 +3494,13 @@ func perfRunLevel(
 	idleReads, loadReads := perfNewRecorder(), perfNewRecorder()
 	if readerCount > 0 {
 		readers.reads = perfLoadReads(t, cfg, d, store)
-		readers.warm(t, pool, cfg.warmup)
+		readers.warm(t, pools.each(), cfg.warmup)
 		if cfg.idle > 0 {
 			idleReads = readers.run(ctx, time.Now().Add(cfg.idle))
 		}
 	}
 	before, retriesBefore := pool.Stat(), store.Retries()
+	readBefore := pools.read.Stat()
 	sampler := perfSampleWaits(t, d, appName)
 	var (
 		mu         sync.Mutex
@@ -3377,13 +3516,13 @@ func perfRunLevel(
 	// The pool's counters, the Store's and the backends' waits are read as
 	// the window ends, before the goroutines thin out.
 	var windowRetries int64
-	var windowStat *pgxpool.Stat
+	var windowStat, readStat *pgxpool.Stat
 	var waits string
 	windowDone := make(chan struct{})
 	go func() {
 		defer close(windowDone)
 		time.Sleep(time.Until(deadline))
-		windowRetries, windowStat = store.Retries(), pool.Stat()
+		windowRetries, windowStat, readStat = store.Retries(), pool.Stat(), pools.read.Stat()
 		waits = sampler.report()
 	}()
 	// The readers stop when the window ends: they read under the full load
@@ -3446,9 +3585,9 @@ func perfRunLevel(
 	}
 	writes, fenceReads := result.writes, result.fenceReads
 	var b strings.Builder
-	fmt.Fprintf(&b, "%d goroutines, %d dashboard readers, main pool of %d, %d namespaces, on %s: a window of %s, then %.1fs for"+
-		" the lifecycles in flight\n", goroutines, readerCount, cfg.maxConns, cfg.namespaces, d.schema, cfg.duration,
-		(elapsed - cfg.duration).Seconds())
+	fmt.Fprintf(&b, "%d goroutines, %d dashboard readers, main pool of %d, read pool of %d, %d namespaces, on %s: a window of"+
+		" %s, then %.1fs for the lifecycles in flight\n", goroutines, readerCount, cfg.maxConns, cfg.readConns, cfg.namespaces,
+		d.schema, cfg.duration, (elapsed - cfg.duration).Seconds())
 	fmt.Fprintf(&b, "each lifecycle is %s\n", lc.describe())
 	fmt.Fprintf(&b, "throughput in the window: %.0f writes/s (%d committed), which is %.1f lifecycles/s at %d writes each;"+
 		" %.0f fence reads/s beside them\n", result.writesPerSecond(), result.windowWrites,
@@ -3469,6 +3608,14 @@ func perfRunLevel(
 		result.acquireWait.Round(time.Millisecond), perfMS(result.acquireWait/time.Duration(max(result.acquires, 1))),
 		(windowStat.EmptyAcquireWaitTime() - before.EmptyAcquireWaitTime()).Round(time.Millisecond),
 		windowStat.CanceledAcquireCount()-before.CanceledAcquireCount(), windowStat.TotalConns(), windowStat.MaxConns())
+	if pools.read != pools.main {
+		acquires, empty := readStat.AcquireCount()-readBefore.AcquireCount(), readStat.EmptyAcquireCount()-readBefore.EmptyAcquireCount()
+		wait := readStat.AcquireDuration() - readBefore.AcquireDuration()
+		fmt.Fprintf(&b, "the read pool over the window: AcquireCount %d, EmptyAcquireCount %d (%.0f%% waited for a connection),"+
+			" AcquireDuration %s (mean %s ms), TotalConns %d of MaxConns %d\n", acquires, empty,
+			100*float64(empty)/float64(max(acquires, 1)), wait.Round(time.Millisecond), perfMS(wait/time.Duration(max(acquires, 1))),
+			readStat.TotalConns(), readStat.MaxConns())
+	}
 	fmt.Fprintf(&b, "latency by method over the whole run, pool wait and retries included:\n%s",
 		perfLatencyTable(merged, test, goroutines))
 	if readerCount > 0 {
@@ -3489,23 +3636,35 @@ func perfRunLevel(
 }
 
 // perfReadReport renders the dashboard reads of one mixed level: each
-// read's latency under the load next to its latency before it.
+// read's latency under the load next to its latency before it, and how much
+// of the latency under the load was waiting for a connection of the pool
+// and how much came after it: the transaction, its retries and decoding.
 func perfReadReport(cfg perfConfig, result perfLevelResult, reads []perfRead, idle, load *perfRecorder) string {
 	rows := make([]string, 0, len(reads))
 	for _, read := range reads {
 		under, quiet := perfSummarize(load.samples[read.name]), perfSummarize(idle.samples[read.name])
-		rows = append(rows, fmt.Sprintf("%s\t%d\t%d\t%s\t%s\t%s\t%s\t%d\t%s\t%s", read.name, under.n, load.failed[read.name],
-			perfMS(under.p50), perfMS(under.p95), perfMS(under.p99), perfMS(under.max), quiet.n, perfMS(quiet.p50), perfMS(quiet.p95)))
+		waits, rest := load.split(read.name)
+		wait, after := perfSummarize(waits), perfSummarize(rest)
+		rows = append(rows, fmt.Sprintf("%s\t%d\t%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s", read.name, under.n,
+			load.failed[read.name], perfMS(under.p50), perfMS(under.p95), perfMS(under.p99), perfMS(under.max), perfMS(wait.p50),
+			perfMS(wait.p99), perfMS(after.p50), perfMS(after.p99), quiet.n, perfMS(quiet.p50), perfMS(quiet.p95)))
 		perfMixedReadCSV.row(cfg.scale, result.goroutines, result.readers, read.name, under.n, load.failed[read.name], under.p50,
-			under.p95, under.p99, under.max, quiet.n, quiet.p50, quiet.p95)
+			under.p95, under.p99, under.max, quiet.n, quiet.p50, quiet.p95, wait.p50, wait.p95, wait.p99, after.p50, after.p95,
+			after.p99)
 	}
+	waits, rest := load.split("")
+	wait, after := perfSummarize(waits), perfSummarize(rest)
 	var b strings.Builder
-	fmt.Fprintf(&b, "dashboard reads by %d readers on the same Store and pool, in the window: %.0f reads/s, %d read, %d failed\n",
+	fmt.Fprintf(&b, "dashboard reads by %d readers on the same Store, in the window: %.0f reads/s, %d read, %d failed\n",
 		result.readers, float64(result.windowReads)/result.window.Seconds(), result.reads.ok, result.reads.failed)
 	fmt.Fprintf(&b, "all reads together under the load: p50 %s ms, p95 %s ms, p99 %s ms, max %s ms; idle for %s before it:"+
 		" p50 %s ms, p95 %s ms, p99 %s ms (%d reads)\n", perfMS(result.read.p50), perfMS(result.read.p95), perfMS(result.read.p99),
 		perfMS(result.read.max), cfg.idle, perfMS(result.idle.p50), perfMS(result.idle.p95), perfMS(result.idle.p99), result.idle.n)
-	b.WriteString(perfTable("read\tunder load\tfailed\tp50 ms\tp95 ms\tp99 ms\tmax ms\tidle\tidle p50 ms\tidle p95 ms", rows))
+	fmt.Fprintf(&b, "of that, waiting for a connection: mean %s ms, p50 %s ms, p95 %s ms, p99 %s ms, max %s ms; and after it:"+
+		" mean %s ms, p50 %s ms, p95 %s ms, p99 %s ms\n", perfMS(wait.mean), perfMS(wait.p50), perfMS(wait.p95), perfMS(wait.p99),
+		perfMS(wait.max), perfMS(after.mean), perfMS(after.p50), perfMS(after.p95), perfMS(after.p99))
+	b.WriteString(perfTable("read\tunder load\tfailed\tp50 ms\tp95 ms\tp99 ms\tmax ms\twait p50 ms\twait p99 ms\t"+
+		"after wait p50 ms\tafter wait p99 ms\tidle\tidle p50 ms\tidle p95 ms", rows))
 	if result.reads.failed > 0 {
 		fmt.Fprintf(&b, "failed reads:\n%s", perfErrorKinds(load))
 	}
