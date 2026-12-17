@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	storagev1 "github.com/orka-agents/orka/pkg/storage/v1"
 	"github.com/stretchr/testify/require"
 
@@ -293,6 +294,92 @@ func TestSearchFoldsASCIIOnly(t *testing.T) {
 	hits, err = store.SearchTranscript(t.Context(), storagev1.TranscriptSearchFilter{Namespace: namespace, Query: "école"})
 	require.NoError(t, err)
 	require.Empty(t, hits)
+}
+
+// A search of a whole namespace returns its newest matches, newest first and
+// by ID among equal times, whatever share of the messages match, and leaves
+// out the gateway's Sessions. It finds them by reading the messages in that
+// order, so it reads no further than the last of them, also in the plan a
+// connection keeps for any arguments.
+func TestANamespaceSearchReturnsItsNewestMatches(t *testing.T) {
+	store := newDataset(t)
+	epoch := advance(t, store)
+	sessions := []string{"one", "two", "three", "gateway"}
+	for _, name := range sessions {
+		sessionType := "task"
+		if name == "gateway" {
+			sessionType = storagev1.SessionTypeGateway
+		}
+		require.NoError(t, store.CreateSession(writeContext(t, store, epoch, "CreateSession"), &storagev1.SessionRecord{
+			Namespace: namespace, Name: name, SessionType: sessionType, CreatedAt: requestTime, UpdatedAt: requestTime,
+		}))
+	}
+	const perSession = 1000
+	appended := map[string][]storagev1.SessionMessage{}
+	for i := range perSession {
+		for at, name := range sessions {
+			content := "Deploy"
+			if i%50 == at {
+				content += " QUORUM"
+			}
+			if i == 7 {
+				content += " zebrafish"
+			}
+			// Eight messages share each time, two of each Session.
+			appended[name] = append(appended[name], storagev1.SessionMessage{
+				ID: fmt.Sprintf("%s-%d", name, i), Role: []string{"user", "assistant"}[i%2], Content: content,
+				Timestamp: requestTime.Add(time.Duration(i/2) * time.Second),
+			})
+		}
+	}
+	for _, name := range sessions {
+		require.NoError(t, store.AppendMessages(writeContext(t, store, epoch, "AppendMessages"), namespace, name, appended[name]))
+	}
+	conn := datasetConn(t, store)
+	_, err := conn.Exec(t.Context(), `ANALYZE session_messages, sessions`)
+	require.NoError(t, err)
+
+	for name, filter := range map[string]storagev1.TranscriptSearchFilter{
+		"common":          {Query: "deploy", Limit: 10},
+		"sparse":          {Query: "quorum", Limit: 10},
+		"sparse, all":     {Query: "quorum", Limit: 50},
+		"rare":            {Query: "zebrafish", Limit: 10},
+		"missing":         {Query: "xylophone", Limit: 10},
+		"two terms":       {Query: "deploy quorum", Limit: 5},
+		"one role":        {Query: "quorum", Roles: []string{"assistant"}, Limit: 10},
+		"one Session out": {Query: "quorum", ExcludeSessionName: "two", Limit: 10},
+	} {
+		filter.Namespace = namespace
+		rows, err := conn.Query(t.Context(), `SELECT m.id FROM session_messages m JOIN sessions s USING (namespace)
+			WHERE s.name = m.session_name AND s.session_type <> 'gateway' AND m.session_name <> $1
+				AND ($2::text[] IS NULL OR m.role = ANY($2))
+				AND NOT EXISTS (SELECT 1 FROM unnest($3::text[]) term WHERE strpos(lower(m.content), term) = 0)
+			ORDER BY m.created_at DESC, m.id DESC LIMIT $4`,
+			filter.ExcludeSessionName, filter.Roles, strings.Fields(filter.Query), filter.Limit)
+		require.NoError(t, err)
+		want, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+		require.NoError(t, err)
+		hits, err := store.SearchTranscript(t.Context(), filter)
+		require.NoError(t, err)
+		got := []int64{}
+		for _, hit := range hits {
+			got = append(got, hit.MessageID)
+		}
+		require.Equal(t, want, got, name)
+
+		query, args := pgstore.TranscriptSearchQueryForTest(filter)
+		for _, mode := range []string{"force_custom_plan", "force_generic_plan"} {
+			_, err := conn.Exec(t.Context(), `SET plan_cache_mode = `+mode)
+			require.NoError(t, err)
+			rows, err := conn.Query(t.Context(), `EXPLAIN (COSTS OFF) `+query, args...)
+			require.NoError(t, err)
+			lines, err := pgx.CollectRows(rows, pgx.RowTo[string])
+			require.NoError(t, err)
+			plan := strings.Join(lines, "\n")
+			require.Contains(t, plan, "Index Scan using session_messages_search", "%s, %s", name, mode)
+			require.NotContains(t, plan, "Sort", "%s, %s", name, mode)
+		}
+	}
 }
 
 // A write that names no lock owner is no owner's write: the fenced writes

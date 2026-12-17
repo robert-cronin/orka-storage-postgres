@@ -35,3 +35,7 @@ func MigrateAnyEncodingForTest(ctx context.Context, conn *pgx.Conn, schema strin
 // GatewaySessionCleanupOperationForTest returns the operation ID and digest
 // of a Gateway Session's retention cleanup.
 var GatewaySessionCleanupOperationForTest = gatewaySessionCleanupOperation
+
+// TranscriptSearchQueryForTest returns the statement of a transcript search
+// and its arguments.
+var TranscriptSearchQueryForTest = transcriptSearchQuery
