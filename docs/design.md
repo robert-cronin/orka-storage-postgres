@@ -209,8 +209,11 @@ read-only snapshot transaction can observe a state no serial order produces.
 **Retries.** A serialization failure (`40001`) or deadlock (`40P01`) from any
 statement, including `COMMIT`, means nothing committed. The runner rolls
 back and reruns the whole method body with jittered backoff while the call's
-deadline allows, then returns `ErrUnavailable`. Retries and their causes are
-exported as metrics so a hot spot that needs explicit locking is visible.
+deadline allows, then returns `ErrUnavailable`. The number of retries is
+exported as a metric (`orka_storage_postgres_transaction_retries_total`, on
+`--metrics-address`), so a workload that conflicts with itself is visible;
+which statements conflict is found with the server's log or the performance
+harness.
 
 **Guard rows give fencing real-time order.** Serializability alone is not
 enough for fences: a write that read epoch 5 may commit after
@@ -251,9 +254,12 @@ write. A replay returns the stored result after the Task data fence check, as
 SQLite does; writes whose result names records keep identifiers and read
 them again. Results are kept whole up to the contract's 10 MiB result bound.
 Retention is `MinReceiptRetention` plus a 15-minute clock-step allowance, the
-SQLite value; `PruneOperationReceipts`, which Orka's maintenance loop calls,
-deletes expired receipts in bounded batches ordered by an index on the
-recorded time. Connector custody receipts carry a custody scope so removing
+SQLite value; `PruneOperationReceipts` deletes expired receipts in bounded
+batches ordered by an index on the recorded time. Orka's maintenance loop
+prunes only its embedded SQLite store and calls no adapter, so the adapter
+process calls it itself: every `--receipt-prune-interval` it removes the
+expired receipts in batches of `--receipt-prune-batch`, small enough that the
+transaction's predicate locks stay on single index pages. Connector custody receipts carry a custody scope so removing
 the custody clears the receipt's copy.
 
 **Leases** (Session locks, chat turns, gateway event and delivery claims,
@@ -363,13 +369,28 @@ address cannot carry a stored password to an Azure server. An
 - a main pool (default 16) for everything else.
 
 Connections live at most 45 minutes with jitter, so they renew their tokens
-and follow DNS after a failover, and idle ones close after 5 minutes. Each
-connection sets `application_name`, `search_path`, `synchronous_commit=on`
-and `idle_in_transaction_session_timeout`. Call deadlines come from the
-call's context, which adapterkit bounds per call class. The migration runner
-uses its own connection. Pool sizes must fit the server tier's
-`max_connections` across replicas; the adapter is stateless apart from its
-pools, so it can run more than one replica.
+and follow DNS after a failover, and idle ones close after 5 minutes, except
+the `--min-conns` (default 4, capped at the pool's size) each pool opens at
+start and keeps, so a call after a quiet spell does not wait for a connection
+and its sign-in. The pool pings a connection before handing it out only when
+it sat idle for more than 30 seconds, not pgxpool's 1 second, which cost
+low-rate calls a round trip each. Each connection sets `application_name`,
+`search_path`, `synchronous_commit=on` and
+`idle_in_transaction_session_timeout`. Call deadlines come from the call's
+context, which adapterkit bounds per call class. The migration runner uses
+its own connection. Pool sizes must fit the server tier's `max_connections`
+across replicas; the adapter is stateless apart from its pools, so it can run
+more than one replica.
+
+**Admission.** adapterkit admits a bounded number of calls of each class and
+refuses the next as overloaded. The limits follow the main pool: 8 times its
+size for interactive calls, its size for bulk calls and a quarter of it for
+background calls, each settable by flag. An admitted call that finds every
+connection in use waits for one. The adapter checks readiness every 2
+seconds, under the 5 seconds a description of the dataset stays good for
+admitting reads, so no read describes the Store first.
+[operations.md](operations.md) has the flags, the metrics and the PostgreSQL
+settings to review.
 
 ## 9. Testing and CI
 
