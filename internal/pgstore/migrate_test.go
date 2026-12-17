@@ -33,6 +33,7 @@ var releasedSchemaFiles = map[string]string{
 	"0010_outbox_projections.sql":  "f60a1018a8af0b0a3e7c46a126e84c0f75044655e78b580e28f7b05b0dfcb6aa",
 	"0011_gateway_events.sql":      "51dc073eeb215d337885d764f82090dc6166135bdd2a780b41bc22e573eecd39",
 	"0012_security.sql":            "9d4f163bfd576d8ee9340bdfe32eaecdeaf500b83cf679ac4dda719b05dab662",
+	"0013_query_indexes.sql":       "34c7d4c680bda0a589cf6eb5af2dfa01b662368bc22d5f5bd4f7e2db4e867228",
 }
 
 func TestReleasedSchemaFilesNeverChange(t *testing.T) {
