@@ -15,7 +15,7 @@ production server will do.
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--max-conns` | 16 | Connections in the main pool, which serves every write and the reads the other two pools do not. |
-| `--read-max-conns` | 8 | Connections in the read pool, which serves the interactive reads no write waits for. `0` serves them from the main pool. |
+| `--read-max-conns` | 8 | Connections in the read pool, which serves the reads no write waits for: interactive reads and `GetResult`. `0` serves them from the main pool. |
 | `--control-max-conns` | 2 | Connections in the control pool: `Describe`, `HealthCheck`, controller epoch and binding calls. |
 | `--min-conns` | 4 | Connections each pool opens at start and keeps open, capped at the pool's size. `0` keeps none. |
 
@@ -25,24 +25,36 @@ production server will do.
   `--min-conns` per pool open even when idle (4 + 4 + 2 with the defaults).
   The total across replicas must fit the server's `max_connections` with room
   for operators and monitoring.
-- **Reads have their own pool.** Lists, searches, reports and lookups, which
-  are what a dashboard and the controller's own queries make, take their
-  connection from the read pool. Under load every connection of the main pool
-  is in a write's transaction and each call waits its turn for one; a read
-  that shares the pool waits in the same queue, and a slow report that shares
-  it holds a connection the writes are waiting for.
+- **Reads have their own pool.** Lists, searches, reports, results and
+  lookups, which are what a dashboard and the controller's own queries make,
+  take their connection from the read pool. Under load every connection of
+  the main pool is in a write's transaction and each call waits its turn for
+  one; a read that shares the pool waits in the same queue, and a slow report
+  that shares it holds a connection the writes are waiting for.
 - **Three kinds of read stay on the main pool**: the Task data fence and Task
   Job authority reads Orka makes before each fenced write, which arrive at
   the rate of the writes and would bring the writers' queue to the read pool
-  with them; bulk reads such as `GetResult` and `GetArtifact`, which may
-  carry megabytes; and background reads such as exports, which may run for
-  minutes.
+  with them; bulk reads other than `GetResult`, such as `GetArtifact`, which
+  may carry megabytes; and background reads such as exports, which may run
+  for minutes.
 - **Size the read pool for the reads in flight.** Each read holds a
   connection while its statement runs, so many open dashboards, or reports
   over long periods, need more of them. Raise `--read-max-conns` when
   `orka_storage_postgres_pool_empty_acquire_wait_seconds_total{pool="read"}`
   grows. A read pool does not make a read's own statement faster: a report
   that takes 100 ms on a busy server still does.
+- **What the read pool costs and gains.** It adds connections, so on a server
+  short of CPU each statement runs a little slower. On a shared, busy machine
+  with 8 readers, 27 pairs of runs with and without it, at 64 and at 256
+  writers, had the median read 30% to 55% lower with it, and no wait for a
+  connection. The write rate was lower with it in 18 of the 27, by 3% to 14%
+  in the three larger sets and 30% in the smallest, and the p99 of all reads,
+  which the reports set, went either way. Giving the same 8 connections to the
+  main pool instead kept the reads in the writers' queue: at 256 writers it
+  did no better for reads than no read pool. With 32 readers that never
+  paused, all 8 connections were in use and reads waited as long as they did
+  without the pool. Set `--read-max-conns=0` where the write rate matters more
+  than how soon a list loads.
 - **More connections are not more throughput.** Every connection in use is a
   concurrent `SERIALIZABLE` transaction, and concurrent transactions that
   touch the same rows fail and run again. In one sweep of the concurrent Task
@@ -220,10 +232,10 @@ server, where the service allows.
 
 `work_mem` (default 4MB, takes effect on a reload) bounds what one step of a
 statement keeps in memory before it writes to temporary files. Usage reports
-are the statements that cross it: a report collects the period's records
-before it totals them, and on a seeded namespace of 21,000 usage records the
-report of all time wrote about 25 MB to temporary files and the report of the
-last 7 days about 3 MB. `work_mem` of 32MB kept both in memory. Every
-connection may use that much for each such step, so size it against the pools
-and the server's memory, and watch `temp_bytes` in `pg_stat_database` to see
-whether reports still spill.
+are the statements that cross it: on a seeded namespace of 21,000 usage
+records the report of all time wrote about 25 MB to temporary files and the
+report of the last 7 days about 3 MB. `work_mem` of 32MB kept both in memory
+and made neither measurably faster, so the default is fine here. Where
+temporary files are slow, watch `temp_bytes` in `pg_stat_database` before
+raising it, and remember that every connection may use that much for each
+such step.

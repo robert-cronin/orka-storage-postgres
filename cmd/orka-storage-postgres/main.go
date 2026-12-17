@@ -71,7 +71,7 @@ const (
 	// refused read, so a lower limit would refuse them under load.
 	// Background calls are on no Task's path and get one eighth of the pool.
 	backgroundCallEighths = 1
-	// maxPoolConns bounds either pool's size.
+	// maxPoolConns bounds each pool's size.
 	maxPoolConns = 1 << 16
 )
 
@@ -150,7 +150,7 @@ func parseOptions(args []string, output io.Writer) (command string, opts options
 	flags.StringVar(&opts.migrate, "migrate", migrateAuto, "migrate the dataset schema before serving: auto or off")
 	flags.IntVar(&opts.maxConns, "max-conns", defaultMaxConns, "connections in the main pool")
 	flags.IntVar(&opts.readMaxConns, "read-max-conns", defaultReadMaxConns,
-		"connections in the read pool, for the interactive reads no write waits for, such as lists, searches and reports; "+
+		"connections in the read pool, for the reads no write waits for, such as lists, searches, reports and results; "+
 			"0 serves them from the main pool")
 	flags.IntVar(&opts.controlMaxConns, "control-max-conns", defaultControlMaxConns,
 		"connections reserved for health and ownership calls")
