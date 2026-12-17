@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -81,9 +82,9 @@ func TestOptionsAreValidated(t *testing.T) {
 }
 
 // The pools keep warm connections, the call limits follow the main pool's
-// size, receipts are pruned in batches small enough for their predicate
-// locks to stay narrow, and the adapter's own metrics are off, unless the
-// flags say otherwise.
+// size and leave half of it to interactive calls, receipts are pruned in
+// batches small enough for their predicate locks to stay narrow, and the
+// adapter's own metrics are off, unless the flags say otherwise.
 func TestPoolLimitAndMaintenanceDefaults(t *testing.T) {
 	parse := func(args ...string) options {
 		t.Helper()
@@ -100,17 +101,21 @@ func TestPoolLimitAndMaintenanceDefaults(t *testing.T) {
 	require.Equal(t, 16, opts.maxConns)
 	require.Equal(t, 2, opts.controlMaxConns)
 	require.Equal(t, 4, opts.minConns)
-	require.Equal(t, [3]int{128, 16, 4}, limitsOf(opts), "interactive, bulk and background calls for a pool of 16")
+	require.Equal(t, [3]int{128, 6, 2}, limitsOf(opts), "interactive, bulk and background calls for a pool of 16")
 	require.EqualValues(t, adapterkit.DefaultMaxConcurrentStreams, concurrentStreams(callLimits(opts)))
 	require.Equal(t, time.Minute, opts.receiptPruneInterval)
 	require.Equal(t, 25, opts.receiptPruneBatch)
 	require.Empty(t, opts.metricsAddress)
 
 	opts = parse("--max-conns", "64")
-	require.Equal(t, [3]int{512, 64, 16}, limitsOf(opts), "the limits follow the pool")
-	require.EqualValues(t, 512+64+16+adapterkit.DefaultLimits().MaxConcurrent[storagev1.CallControl], concurrentStreams(callLimits(opts)),
+	require.Equal(t, [3]int{512, 24, 8}, limitsOf(opts), "the limits follow the pool")
+	require.EqualValues(t, 512+24+8+adapterkit.DefaultLimits().MaxConcurrent[storagev1.CallControl], concurrentStreams(callLimits(opts)),
 		"one client connection carries every call the limits admit")
-	require.Equal(t, [3]int{8, 1, 2}, limitsOf(parse("--max-conns", "1")), "no limit derives to zero, which adapterkit reads as unset")
+	for _, size := range []int{8, 16, 24, 32, 64, 128} {
+		limits := limitsOf(parse("--max-conns", strconv.Itoa(size)))
+		require.Equal(t, size/2, limits[1]+limits[2], "bulk and background calls together get half of a pool of %d", size)
+	}
+	require.Equal(t, [3]int{8, 1, 1}, limitsOf(parse("--max-conns", "1")), "no limit derives to zero, which adapterkit reads as unset")
 
 	opts = parse("--max-conns", "32", "--min-conns", "0", "--max-interactive-calls", "100", "--max-bulk-calls", "12",
 		"--max-background-calls", "4", "--receipt-prune-interval", "0", "--receipt-prune-batch", "10", "--metrics-address", ":9090")

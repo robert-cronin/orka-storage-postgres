@@ -384,9 +384,10 @@ more than one replica.
 
 **Admission.** adapterkit admits a bounded number of calls of each class and
 refuses the next as overloaded. The limits follow the main pool: 8 times its
-size for interactive calls, its size for bulk calls and a quarter of it for
-background calls, each settable by flag. An admitted call that finds every
-connection in use waits for one. The adapter checks readiness every 2
+size for interactive calls, three eighths of it for bulk calls and one eighth
+for background calls, each settable by flag, so bulk and background calls
+together never hold more than half the pool's connections. An admitted call
+that finds every connection in use waits for one. The adapter checks readiness every 2
 seconds, under the 5 seconds a description of the dataset stays good for
 admitting reads, so no read describes the Store first.
 [operations.md](operations.md) has the flags, the metrics and the PostgreSQL

@@ -56,8 +56,8 @@ seconds. It does not send a refused read again; the caller gets the error.
 | Flag | Default | With 16 connections | Calls |
 | --- | --- | --- | --- |
 | `--max-interactive-calls` | 8 × `--max-conns` | 128 | Everything not listed below: Task, Session, event, usage and dashboard reads and writes. |
-| `--max-bulk-calls` | `--max-conns` | 16 | Calls that may carry megabytes: results, prompt result receipts, artifacts, sealed snapshots and native sessions, export records. |
-| `--max-background-calls` | `--max-conns` ÷ 4, at least 2 | 4 | Maintenance, import and export. |
+| `--max-bulk-calls` | ⅜ of `--max-conns` | 6 | Calls that may carry megabytes: results, prompt result receipts, artifacts, sealed snapshots and native sessions, export records. |
+| `--max-background-calls` | ⅛ of `--max-conns` | 2 | Maintenance, import and export. |
 | (none) | 8 | 8 | Control calls, on the control pool. |
 
 - The limits follow `--max-conns`, so a larger pool admits more calls without
@@ -67,19 +67,25 @@ seconds. It does not send a refused read again; the caller gets the error.
 - An admitted call that finds every connection in use waits for one, in
   arrival order, within its class's time limit. So the interactive limit is
   how deep that queue may grow before calls are refused instead.
+- **Bulk and background calls together get half the main pool.** However long
+  they hold their connections, with a 10 MiB result or an export that runs
+  for minutes, the other half is left to interactive calls. adapterkit's own
+  defaults, 16 of each, would let them hold a pool of 16 twice over.
 - **Bulk calls are on every Task's path** (`SaveResult`,
   `CommitSealedSessionTurnFinalization`, `GetResult`), so the bulk limit is
-  not lowered below the pool's size by default. By the harness's per-call
-  times, 256 Tasks in flight on 16 connections keep 4 to 5 bulk calls in
-  flight on average, and a limit of 6 would then refuse roughly one bulk call
-  in six. The cost of that choice is that bulk and background calls together
-  can hold every connection of the main pool while interactive calls wait.
-  Where large results or artifacts make that a problem, set
-  `--max-bulk-calls` to about three eighths of the pool and accept the
-  refusals. Each admitted bulk call may hold a 10 MiB payload in memory.
+  the one a busy installation reaches first. By the harness's per-call times,
+  64 Tasks in flight on 16 connections keep about one bulk call in flight and
+  256 keep 4 to 5, so the default of 6 is reached only in bursts; at that
+  heavier load roughly one bulk call in six would be refused. That estimate
+  is not a measurement: the harness calls the Store directly and passes no
+  admission. A refused write costs a pause before Orka sends it again; a
+  refused read, such as `GetResult`, is an error to its caller. If the metric
+  below shows bulk methods refused, raise `--max-bulk-calls`, up to
+  `--max-conns` if results and artifacts are small, or raise `--max-conns`
+  and let the limits follow.
 - Watch `orka_storage_server_requests_total{reason="OVERLOADED"}` on the probe
-  address: any sustained rate means a limit is too low for the load, or the
-  database too slow for it.
+  address, by method: any sustained rate means a limit is too low for the
+  load, or the database too slow for it.
 
 ## Readiness and the dataset description
 
@@ -90,7 +96,7 @@ every 2 seconds, so no read pays for a `Describe`. `Describe` itself takes a
 few milliseconds: it reads the dataset row, the server's settings and the
 dataset's size, and checks whether any table holds a record, starting with
 the controller epochs so that its predicate lock lands on a table only an
-epoch advance writes.
+epoch advance or mirror sync writes.
 
 ## Operation receipt pruning
 
