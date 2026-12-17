@@ -38,14 +38,25 @@ func observationIDs(observations []storagev1.UsageObservation) []string {
 	return ids
 }
 
+// replica opens another provider over store's dataset, as a second adapter
+// process serving it would.
+func replica(t *testing.T, store *pgstore.Store) *pgstore.Store {
+	t.Helper()
+	location, ok := locations.Load(store)
+	require.True(t, ok)
+	return openStore(t, location.(datasetLocation))
+}
+
 // A recording waits for an earlier one of its namespace that holds its
 // accounting sequence, so observations with equal times are read in the
 // order they committed. A database sequence would let the later recording
 // commit first, and a reader that saw it could then see the earlier one
-// appear before it.
+// appear before it. The two recordings go through two providers, as two
+// adapter processes would send them: only the counter row orders those.
 func TestUsageAccountingOrderFollowsCommitOrder(t *testing.T) {
 	store := newDataset(t)
 	epoch := advance(t, store)
+	other := replica(t, store)
 	recordUsage(t, store, epoch, usageObservation("probe"))
 
 	// Another session holds an uncommitted row with the next sequence, so
@@ -61,8 +72,8 @@ func TestUsageAccountingOrderFollowsCommitOrder(t *testing.T) {
 	firstCtx := writeContext(t, store, epoch, "RecordUsage")
 	first := inBackground(func() error { return store.RecordUsage(firstCtx, usageObservation("first")) })
 	waitForLockWaiter(t, store, "INSERT INTO usage_observations ")
-	secondCtx := writeContext(t, store, epoch, "RecordUsage")
-	second := inBackground(func() error { return store.RecordUsage(secondCtx, usageObservation("second")) })
+	secondCtx := writeContext(t, other, epoch, "RecordUsage")
+	second := inBackground(func() error { return other.RecordUsage(secondCtx, usageObservation("second")) })
 	waitUntilWaitingOrDone(t, store, "INSERT INTO usage_observation_seqs", 2, func() bool { return len(second) > 0 })
 	overtook := len(second) > 0
 
@@ -70,13 +81,97 @@ func TestUsageAccountingOrderFollowsCommitOrder(t *testing.T) {
 	require.NoError(t, <-first)
 	require.NoError(t, <-second)
 	require.False(t, overtook, "a recording committed before an earlier one that holds a lower sequence")
+	require.Positive(t, other.Retries(), "the later recording ran again once the earlier one had committed")
 	observations, err := store.ListTaskCounterObservations(t.Context(), namespace, taskName)
 	require.NoError(t, err)
 	require.Equal(t, []string{"probe", "first", "second"}, observationIDs(observations))
 }
 
-// Concurrent recordings queue on the namespace's counter row, and the
-// runner retries the serialization failures that follow, so a burst of
+// Recordings of one namespace through one provider take turns before their
+// transactions begin, so the later one takes its snapshot after the earlier
+// one has committed and is never refused for the counter row it changed.
+// Without the turn it would wait for that row inside its transaction and
+// run again.
+func TestUsageRecordingsOfANamespaceTakeTurns(t *testing.T) {
+	store := newDataset(t)
+	epoch := advance(t, store)
+	recordUsage(t, store, epoch, usageObservation("probe"))
+	retries := store.Retries()
+
+	release := holdLock(t, store, `SELECT * FROM usage_observation_seqs WHERE namespace = 'tenant-a' FOR UPDATE`)
+	firstCtx := writeContext(t, store, epoch, "RecordUsage")
+	first := inBackground(func() error { return store.RecordUsage(firstCtx, usageObservation("first")) })
+	waitForLockWaiter(t, store, "INSERT INTO usage_observation_seqs")
+	secondCtx := writeContext(t, store, epoch, "RecordUsage")
+	second := inBackground(func() error { return store.RecordUsage(secondCtx, usageObservation("second")) })
+	// The second recording has no transaction to wait in, so nothing shows
+	// that it has reached its turn; give it the time to.
+	time.Sleep(200 * time.Millisecond)
+	require.Empty(t, second, "the later recording waits for the earlier one")
+
+	release()
+	require.NoError(t, <-first)
+	require.NoError(t, <-second)
+	require.Equal(t, retries, store.Retries(), "neither recording ran again")
+	observations, err := store.ListTaskCounterObservations(t.Context(), namespace, taskName)
+	require.NoError(t, err)
+	require.Equal(t, []string{"probe", "first", "second"}, observationIDs(observations))
+}
+
+// An append that carries usage takes turns with the recordings of its
+// namespace, since it takes the same accounting sequence.
+func TestAnAppendCarryingUsageTakesTurnsWithRecordings(t *testing.T) {
+	store := newDataset(t)
+	epoch := advance(t, store)
+	recordUsage(t, store, epoch, usageObservation("probe"))
+	retries := store.Retries()
+
+	release := holdLock(t, store, `SELECT * FROM usage_observation_seqs WHERE namespace = 'tenant-a' FOR UPDATE`)
+	firstCtx := writeContext(t, store, epoch, "RecordUsage")
+	first := inBackground(func() error { return store.RecordUsage(firstCtx, usageObservation("first")) })
+	waitForLockWaiter(t, store, "INSERT INTO usage_observation_seqs")
+	carrying := executionEvent("stream-a", "session-1")
+	carrying.Usage = &storagev1.ExecutionEventUsage{Observation: usageObservation("second")}
+	_, second := appendInBackground(t, store, epoch, carrying)
+	// The append has no transaction to wait in, so nothing shows that it
+	// has reached its turn; give it the time to.
+	time.Sleep(200 * time.Millisecond)
+	require.Empty(t, second, "the append carrying usage waits for the earlier recording")
+
+	release()
+	require.NoError(t, <-first)
+	require.NoError(t, <-second)
+	require.Equal(t, retries, store.Retries(), "neither write ran again")
+	observations, err := store.ListTaskCounterObservations(t.Context(), namespace, taskName)
+	require.NoError(t, err)
+	require.Equal(t, []string{"probe", "first", "second"}, observationIDs(observations))
+}
+
+// A recording whose context ends while it waits for its turn is refused as
+// unavailable, and leaves the turn to the recordings behind it.
+func TestAUsageRecordingGivesUpItsTurnWithItsContext(t *testing.T) {
+	store := newDataset(t)
+	epoch := advance(t, store)
+	recordUsage(t, store, epoch, usageObservation("probe"))
+
+	release := holdLock(t, store, `SELECT * FROM usage_observation_seqs WHERE namespace = 'tenant-a' FOR UPDATE`)
+	firstCtx := writeContext(t, store, epoch, "RecordUsage")
+	first := inBackground(func() error { return store.RecordUsage(firstCtx, usageObservation("first")) })
+	waitForLockWaiter(t, store, "INSERT INTO usage_observation_seqs")
+
+	secondCtx, cancel := context.WithTimeout(writeContext(t, store, epoch, "RecordUsage"), 100*time.Millisecond)
+	defer cancel()
+	require.ErrorIs(t, store.RecordUsage(secondCtx, usageObservation("second")), storagev1.ErrUnavailable)
+
+	release()
+	require.NoError(t, <-first)
+	recordUsage(t, store, epoch, usageObservation("third"))
+	observations, err := store.ListTaskCounterObservations(t.Context(), namespace, taskName)
+	require.NoError(t, err)
+	require.Equal(t, []string{"probe", "first", "third"}, observationIDs(observations))
+}
+
+// Concurrent recordings of one namespace take turns, so a burst of
 // recordings all commit with distinct sequences.
 func TestConcurrentUsageRecordingsAllCommit(t *testing.T) {
 	store := newDataset(t)

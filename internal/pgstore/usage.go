@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -343,11 +344,77 @@ func mergeUsageTaskSnapshot(task *storagev1.UsageTask, existing storagev1.UsageT
 
 // RecordUsage implements storagev1.UsageStore.
 func (s *Store) RecordUsage(ctx context.Context, observation storagev1.UsageObservation) error {
+	defer s.enterUsageGate(ctx, observation.Namespace)()
 	_, err := writeOperation(ctx, s, "RecordUsage", nil,
 		func(ctx context.Context, tx pgx.Tx, _ time.Time) (noResult, error) {
 			return noResult{}, recordUsageObservation(ctx, tx, observation)
 		})
 	return err
+}
+
+// usageGates queue the writes of one process that may take the accounting
+// sequence of one namespace. Under serializable isolation such writes cannot
+// overlap: the one that reaches the namespace's counter row second waits for
+// the first to commit and is then refused, because the row changed after its
+// snapshot, and runs again from its start. A write therefore waits here for
+// its turn before its transaction begins, holding no connection, and takes
+// its snapshot only once the write before it has committed. The counter row
+// still orders the writes of different processes.
+//
+// A write holds at most one gate, takes it before its transaction and
+// nothing else after it but the pool and the database, so gates cannot
+// deadlock.
+var usageGates = struct {
+	sync.Mutex
+	gates map[usageGateKey]*usageGate
+}{gates: map[usageGateKey]*usageGate{}}
+
+// usageGateKey names a namespace of the dataset a Store serves.
+type usageGateKey struct {
+	store     *Store
+	namespace string
+}
+
+// usageGate is the gate of one namespace: held is full while a write is
+// past it, and writers counts the writes past it or waiting for it, so the
+// gate is dropped with its last write.
+type usageGate struct {
+	held    chan struct{}
+	writers int
+}
+
+// enterUsageGate waits for the turn of a write that may record a new usage
+// observation in namespace, and returns the function that ends the turn,
+// which the write calls once its transaction has ended. A write whose
+// context ends while it waits goes on without a turn, and the transaction
+// runner reports the context's end as it does for any write.
+func (s *Store) enterUsageGate(ctx context.Context, namespace string) (leave func()) {
+	key := usageGateKey{store: s, namespace: namespace}
+	usageGates.Lock()
+	gate := usageGates.gates[key]
+	if gate == nil {
+		gate = &usageGate{held: make(chan struct{}, 1)}
+		usageGates.gates[key] = gate
+	}
+	gate.writers++
+	usageGates.Unlock()
+
+	entered := false
+	select {
+	case gate.held <- struct{}{}:
+		entered = true
+	case <-ctx.Done():
+	}
+	return func() {
+		if entered {
+			<-gate.held
+		}
+		usageGates.Lock()
+		defer usageGates.Unlock()
+		if gate.writers--; gate.writers == 0 {
+			delete(usageGates.gates, key)
+		}
+	}
 }
 
 // recordUsageObservation records an observation in tx, as RecordUsage does.

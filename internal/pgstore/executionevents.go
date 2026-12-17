@@ -28,6 +28,7 @@ type appendedEvent struct {
 func (s *Store) AppendExecutionEvent(
 	ctx context.Context, event *storagev1.ExecutionEvent,
 ) (*storagev1.ExecutionEvent, error) {
+	defer s.enterEventUsageGate(ctx, event)()
 	result, err := writeOperation(ctx, s, "AppendExecutionEvent", nil,
 		func(ctx context.Context, tx pgx.Tx, now time.Time) (appendedEvent, error) {
 			if err := checkContextFence(ctx, tx, lockGuards); err != nil {
@@ -46,6 +47,7 @@ func (s *Store) AppendExecutionEvent(
 func (s *Store) AppendExecutionEventIfAbsent(
 	ctx context.Context, event *storagev1.ExecutionEvent, dedupeKey string,
 ) (*storagev1.ExecutionEvent, bool, error) {
+	defer s.enterEventUsageGate(ctx, event)()
 	result, err := writeOperation(ctx, s, "AppendExecutionEventIfAbsent", nil,
 		func(ctx context.Context, tx pgx.Tx, now time.Time) (appendedEvent, error) {
 			key, err := storagev1.NormalizeExecutionEventDedupeKey(dedupeKey)
@@ -68,6 +70,7 @@ func (s *Store) AppendExecutionEventIfAbsent(
 func (s *Store) AppendExecutionEventWithPlanIfAbsent(
 	ctx context.Context, event *storagev1.ExecutionEvent, dedupeKey string, plan *storagev1.PlanState,
 ) (*storagev1.ExecutionEvent, bool, error) {
+	defer s.enterEventUsageGate(ctx, event)()
 	result, err := writeOperation(ctx, s, "AppendExecutionEventWithPlanIfAbsent", nil,
 		func(ctx context.Context, tx pgx.Tx, now time.Time) (appendedEvent, error) {
 			key, err := storagev1.NormalizeExecutionEventDedupeKey(dedupeKey)
@@ -94,6 +97,11 @@ func (s *Store) AppendExecutionEventWithPlanIfAbsent(
 func (s *Store) AppendExecutionEventsIfAbsent(
 	ctx context.Context, appends []storagev1.ExecutionEventAppend,
 ) ([]storagev1.ExecutionEventAppendResult, error) {
+	events := make([]*storagev1.ExecutionEvent, len(appends))
+	for i, entry := range appends {
+		events[i] = entry.Event
+	}
+	defer s.enterEventUsageGate(ctx, events...)()
 	return writeOperation(ctx, s, "AppendExecutionEventsIfAbsent", nil,
 		func(ctx context.Context, tx pgx.Tx, now time.Time) ([]storagev1.ExecutionEventAppendResult, error) {
 			keys := make([]string, len(appends))
@@ -117,6 +125,28 @@ func (s *Store) AppendExecutionEventsIfAbsent(
 			}
 			return results, nil
 		})
+}
+
+// enterEventUsageGate waits for the turn of an append whose events carry
+// usage observations of one namespace, as enterUsageGate does, since it may
+// take that namespace's accounting sequence. An append without usage waits
+// for nothing. Neither does one with usage of several namespaces: a write
+// holds one gate at most, and their counter rows order it.
+func (s *Store) enterEventUsageGate(ctx context.Context, events ...*storagev1.ExecutionEvent) (leave func()) {
+	namespace, found := "", false
+	for _, event := range events {
+		if event == nil || event.Usage == nil {
+			continue
+		}
+		if found && event.Usage.Observation.Namespace != namespace {
+			return func() {}
+		}
+		namespace, found = event.Usage.Observation.Namespace, true
+	}
+	if !found {
+		return func() {}
+	}
+	return s.enterUsageGate(ctx, namespace)
 }
 
 // appendExecutionEvent appends event, or returns the event of its stream
