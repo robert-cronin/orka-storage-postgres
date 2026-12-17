@@ -215,6 +215,22 @@ func (s *Store) ListSessions(ctx context.Context, namespace string) ([]storagev1
 	return sessions, err
 }
 
+// The first page of sessions and a page after a cursor are two statements.
+// A cursor page bounds its scan of sessions_page by the cursor's creation
+// time and leaves the name to decide among the sessions created at that
+// time, which a condition that also holds without a cursor cannot do.
+const (
+	sessionsFirstPageSQL = `SELECT ` + sessionMetadataColumns + ` FROM sessions
+		WHERE namespace = $1 AND ($2 = '' OR session_type <> $2)
+		ORDER BY created_at DESC, name
+		LIMIT $3`
+	sessionsNextPageSQL = `SELECT ` + sessionMetadataColumns + ` FROM sessions
+		WHERE namespace = $1 AND ($2 = '' OR session_type <> $2)
+			AND created_at <= $3 AND (created_at < $3 OR name > $4)
+		ORDER BY created_at DESC, name
+		LIMIT $5`
+)
+
 // ListSessionsPage implements storagev1.SessionStore: newest first, by
 // creation time and then name, after the cursor.
 func (s *Store) ListSessionsPage(
@@ -223,21 +239,17 @@ func (s *Store) ListSessionsPage(
 	if limit <= 0 {
 		return nil, false, nil
 	}
-	var afterCreatedAt, afterName *string
+	query, args := sessionsFirstPageSQL, []any{namespace, excludeType, int64(limit) + 1}
 	if after != nil {
-		encoded, err := encodeTime(after.CreatedAt.UTC())
+		afterCreatedAt, err := encodeTime(after.CreatedAt.UTC())
 		if err != nil {
 			return nil, false, err
 		}
-		afterCreatedAt, afterName = &encoded, &after.Name
+		query, args = sessionsNextPageSQL, []any{namespace, excludeType, afterCreatedAt, after.Name, int64(limit) + 1}
 	}
 	var sessions []storagev1.SessionMetadata
 	err := s.read(ctx, "ListSessionsPage", func(ctx context.Context, tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT `+sessionMetadataColumns+` FROM sessions
-			WHERE namespace = $1 AND ($2 = '' OR session_type <> $2)
-				AND ($3::text IS NULL OR created_at < $3 OR (created_at = $3 AND name > $4))
-			ORDER BY created_at DESC, name
-			LIMIT $5`, namespace, excludeType, afterCreatedAt, afterName, int64(limit)+1)
+		rows, err := tx.Query(ctx, query, args...)
 		if err != nil {
 			return fmt.Errorf("list a page of sessions: %w", err)
 		}
