@@ -7,6 +7,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 	storagev1 "github.com/orka-agents/orka/pkg/storage/v1"
 	"github.com/stretchr/testify/require"
 
@@ -273,4 +274,89 @@ func TestAReadsFirstStatementThatCannotBePreparedFailsAsItDidAlone(t *testing.T)
 	require.Equal(t, []string{"SELECT * FROM no_such_table"}, sends[2])
 
 	require.NoError(t, pgstore.ReadForTest(t.Context(), store, firstStatements["QueryRow"]))
+}
+
+// An interactive read that no write waits for takes its connection from the
+// read pool, so it never waits behind the writes for one, nor they behind
+// it. The Task data fence reads that precede each fenced write stay on the
+// main pool with the writes, as do bulk reads, and control reads keep the
+// control pool. Without a read pool every read that is not a control read
+// takes its connection from the main pool.
+func TestEachReadTakesItsConnectionFromItsPool(t *testing.T) {
+	dsn := pgtest.DSN(t)
+	schema := pgtest.NewSchema(t, dsn)
+	require.NoError(t, pgstore.Migrate(t.Context(), pgtest.Conn(t, dsn), schema))
+	pools := map[string]*pgxpool.Pool{
+		"main": pgtest.Pool(t, dsn, schema, 2), "read": pgtest.Pool(t, dsn, schema, 2), "control": pgtest.Pool(t, dsn, schema, 2),
+	}
+	store, err := pgstore.New(pgstore.Config{Main: pools["main"], Read: pools["read"], Control: pools["control"]})
+	require.NoError(t, err)
+	locations.Store(store, datasetLocation{dsn: dsn, schema: schema})
+	t.Cleanup(func() { locations.Delete(store) })
+	epoch := advance(t, store)
+	taskData := registeredTask(t, store, epoch)
+	require.NoError(t, store.SaveResult(writeContext(t, store, epoch, "SaveResult"), namespace, taskName, []byte("result")))
+
+	// served returns the pools that gave out a connection while call ran.
+	served := func(t *testing.T, pools map[string]*pgxpool.Pool, call func() error) []string {
+		t.Helper()
+		before := map[string]int64{}
+		for name, pool := range pools {
+			before[name] = pool.Stat().AcquireCount()
+		}
+		require.NoError(t, call())
+		var names []string
+		for name, pool := range pools {
+			if pool.Stat().AcquireCount() > before[name] {
+				names = append(names, name)
+			}
+		}
+		return names
+	}
+	ctx := t.Context()
+	calls := map[string]func(*pgstore.Store) func() error{
+		"ListSessionsPage": func(store *pgstore.Store) func() error {
+			return func() error {
+				_, _, err := store.ListSessionsPage(ctx, namespace, nil, 10, "")
+				return err
+			}
+		},
+		"ListExecutionEvents": func(store *pgstore.Store) func() error {
+			return func() error {
+				_, err := store.ListExecutionEvents(ctx, storagev1.ExecutionEventFilter{Namespace: namespace, StreamID: taskName})
+				return err
+			}
+		},
+		"ResolveTaskDataFence": func(store *pgstore.Store) func() error {
+			return func() error {
+				_, _, err := store.ResolveTaskDataFence(ctx, namespace, taskName)
+				return err
+			}
+		},
+		"CheckTaskDataFence": func(store *pgstore.Store) func() error {
+			return func() error { return store.CheckTaskDataFence(ctx, taskData) }
+		},
+		"GetResult": func(store *pgstore.Store) func() error {
+			return func() error {
+				_, err := store.GetResult(ctx, namespace, taskName)
+				return err
+			}
+		},
+		"HealthCheck": func(store *pgstore.Store) func() error {
+			return func() error { return store.HealthCheck(ctx) }
+		},
+	}
+	for method, pool := range map[string]string{
+		"ListSessionsPage": "read", "ListExecutionEvents": "read", "ResolveTaskDataFence": "main", "CheckTaskDataFence": "main",
+		"GetResult": "main", "HealthCheck": "control",
+	} {
+		require.Equal(t, []string{pool}, served(t, pools, calls[method](store)), method)
+	}
+
+	delete(pools, "read")
+	shared, err := pgstore.New(pgstore.Config{Main: pools["main"], Control: pools["control"]})
+	require.NoError(t, err)
+	for method, pool := range map[string]string{"ListSessionsPage": "main", "CheckTaskDataFence": "main", "HealthCheck": "control"} {
+		require.Equal(t, []string{pool}, served(t, pools, calls[method](shared)), "%s without a read pool", method)
+	}
 }

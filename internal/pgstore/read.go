@@ -10,11 +10,32 @@ import (
 	storagev1 "github.com/orka-agents/orka/pkg/storage/v1"
 )
 
-// poolFor returns the pool of method's call class: the control pool for
-// call-class control methods, the main pool for the rest.
-func (s *Store) poolFor(method string) *pgxpool.Pool {
-	if info, ok := storagev1.LookupMethod(method); ok && info.Class == storagev1.CallControl {
+// writePathReads are the reads that guard each fenced write of a Task's
+// data: Orka resolves the Task data fence and checks it, with the Jobs it
+// authorizes, before the write. They arrive at the rate of the writes and
+// from as many callers, so on the read pool they would bring the writers'
+// queue with them.
+var writePathReads = map[string]bool{
+	"ResolveTaskDataFence":  true,
+	"CheckTaskDataFence":    true,
+	"CheckTaskJobAuthority": true,
+}
+
+// readPool returns the pool that serves the read method. A call-class
+// control method has the control pool. An interactive read that is not one
+// of writePathReads has the read pool: the lists, searches, reports and
+// lookups a dashboard and the controller make. The main pool has the rest:
+// the reads on the path of each write, and the bulk and background reads,
+// which may hold a connection for megabytes or minutes.
+func (s *Store) readPool(method string) *pgxpool.Pool {
+	info, ok := storagev1.LookupMethod(method)
+	switch {
+	case !ok:
+		return s.main
+	case info.Class == storagev1.CallControl:
 		return s.control
+	case info.Class == storagev1.CallInteractive && !writePathReads[method]:
+		return s.reads
 	}
 	return s.main
 }
@@ -24,7 +45,7 @@ func (s *Store) poolFor(method string) *pgxpool.Pool {
 // in the round trip of fn's first statement and judged before fn sees that
 // statement's results.
 func (s *Store) read(ctx context.Context, method string, fn func(context.Context, pgx.Tx) error) error {
-	return s.inTxLed(ctx, s.poolFor(method), readOnly, servedDataset, fn)
+	return s.inTxLed(ctx, s.readPool(method), readOnly, servedDataset, fn)
 }
 
 // servedDataset is the lead of a read: the dataset row, which must be one

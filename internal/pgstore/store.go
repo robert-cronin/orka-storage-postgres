@@ -42,9 +42,14 @@ const (
 
 // Config configures a Store.
 type Config struct {
-	// Main serves every call that Control does not. Its connections must use
-	// the dataset's schema as their search_path.
+	// Main serves every call that Read and Control do not. Its connections
+	// must use the dataset's schema as their search_path.
 	Main *pgxpool.Pool
+	// Read serves the interactive reads no write waits for, such as lists,
+	// searches and reports, so that they do not wait for a connection behind
+	// the writes, nor the writes behind a slow report: see Store.readPool.
+	// Nil uses Main.
+	Read *pgxpool.Pool
 	// Control serves the calls the method catalog gives CallControl, such as
 	// Describe and AdvanceControllerEpoch, so they get through when Main is
 	// saturated. Nil uses Main.
@@ -62,6 +67,7 @@ type Config struct {
 // dataset.
 type Store struct {
 	main       *pgxpool.Pool
+	reads      *pgxpool.Pool
 	control    *pgxpool.Pool
 	durability storagev1.DurabilityClass
 	// retries counts transactions run again after a serialization failure
@@ -83,10 +89,13 @@ func New(config Config) (*Store, error) {
 		return nil, fmt.Errorf("pgstore: durability class %q is not supported; use %s, %s or %s", config.Durability,
 			storagev1.DurabilityLocalFsync, storagev1.DurabilitySynchronousReplicated, storagev1.DurabilityLocalBuffered)
 	}
+	if config.Read == nil {
+		config.Read = config.Main
+	}
 	if config.Control == nil {
 		config.Control = config.Main
 	}
-	return &Store{main: config.Main, control: config.Control, durability: config.Durability}, nil
+	return &Store{main: config.Main, reads: config.Read, control: config.Control, durability: config.Durability}, nil
 }
 
 // Retries returns how many transactions ran again after a serialization

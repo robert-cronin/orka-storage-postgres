@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 	storagev1 "github.com/orka-agents/orka/pkg/storage/v1"
 	"github.com/stretchr/testify/require"
 )
@@ -203,4 +204,48 @@ func TestCommitErrorsThatMayHaveCommittedAreUnknown(t *testing.T) {
 		require.NotErrorIs(t, classifyCommit(ctx, err), storagev1.ErrOutcomeUnknown, "%v", err)
 	}
 	require.ErrorIs(t, classifyCommit(ctx, severe("57P01", "ERROR", "ERROR")), storagev1.ErrUnavailable)
+}
+
+// Every read method of the catalog has one pool: control calls the control
+// pool, interactive reads the read pool, and the main pool the rest, which
+// are the reads Orka makes before each fenced write and the bulk and
+// background reads.
+func TestEveryReadMethodHasItsPool(t *testing.T) {
+	main, reads, control := new(pgxpool.Pool), new(pgxpool.Pool), new(pgxpool.Pool)
+	store, err := New(Config{Main: main, Read: reads, Control: control})
+	require.NoError(t, err)
+	for method := range writePathReads {
+		info, ok := storagev1.LookupMethod(method)
+		require.True(t, ok, "%s is a contract method", method)
+		require.Equal(t, storagev1.MethodRead, info.Kind, method)
+		require.Equal(t, storagev1.CallInteractive, info.Class, method)
+	}
+	onReadPool := 0
+	for method, info := range storagev1.Methods() {
+		if info.Kind != storagev1.MethodRead {
+			continue
+		}
+		want := main
+		switch {
+		case info.Class == storagev1.CallControl:
+			want = control
+		case info.Class == storagev1.CallInteractive && !writePathReads[method]:
+			want = reads
+			onReadPool++
+		}
+		require.Same(t, want, store.readPool(method), "%s, a %s read", method, info.Class)
+	}
+	require.Positive(t, onReadPool)
+	for method, want := range map[string]*pgxpool.Pool{
+		"ListSessionsPage": reads, "LoadUsage": reads, "ListFindings": reads, "SearchTranscript": reads,
+		"ResolveTaskDataFence": main, "CheckTaskDataFence": main, "CheckTaskJobAuthority": main,
+		"GetResult": main, "ExportRecords": main, "Describe": control, "not a method": main,
+	} {
+		require.Same(t, want, store.readPool(method), method)
+	}
+
+	shared, err := New(Config{Main: main, Control: control})
+	require.NoError(t, err)
+	require.Same(t, main, shared.readPool("ListSessionsPage"), "without a read pool the main pool serves the read")
+	require.Same(t, control, shared.readPool("Describe"))
 }
