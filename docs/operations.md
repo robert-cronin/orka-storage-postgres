@@ -104,10 +104,12 @@ adapter's receipts, so the adapter does:
 | `--receipt-prune-batch` | 25 | Receipts one transaction removes. |
 
 - A pass removes expired receipts a batch at a time, 10 ms apart, until a
-  batch comes back short. A batch took 2 to 7 ms on the test server, which
-  bounds pruning at one to two thousand receipts a second for one replica,
-  several times the 230 writes a second the harness reached. If writes are
-  sustained above that, raise the batch size and read the next point.
+  batch comes back short. A full batch took about 7 ms on the test server,
+  and up to 45 ms while other work saturated it, so one replica removes
+  between about 500 and 1,500 receipts a second. The harness reached 230
+  writes a second on the same server. If writes are sustained above the
+  pruning rate, `operation_receipts` grows: raise the batch size, and read
+  the next point.
 - **Keep batches small.** The pruning transaction reads each receipt it
   removes through the primary key, into which every write inserts. Measured on
   PostgreSQL 17 with default settings, a batch of 30 held predicate locks on 30
