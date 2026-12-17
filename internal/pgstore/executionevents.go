@@ -401,30 +401,38 @@ func (s *Store) ListSessionExecutionEvents(
 	var latest int64
 	err := s.read(ctx, "ListSessionExecutionEvents", func(ctx context.Context, tx pgx.Tx) error {
 		listed = []storagev1.SessionExecutionEvent{}
-		if err := tx.QueryRow(ctx, `SELECT greatest(
-				(SELECT coalesce(max(session_seq), 0) FROM execution_events WHERE namespace = $1 AND session_name = $2),
-				(SELECT coalesce(max(latest_seq), 0) FROM execution_event_session_sequences
-					WHERE namespace = $1 AND session_name = $2))`,
-			filter.Namespace, filter.SessionName).Scan(&latest); err != nil {
-			return fmt.Errorf("read the latest session execution event sequence: %w", err)
-		}
 		args := []any{filter.Namespace, filter.SessionName, filter.AfterSeq, filter.Limit}
 		typed := ""
 		if len(filter.EventTypes) > 0 {
 			args = append(args, filter.EventTypes)
 			typed = " AND type = ANY($5)"
 		}
-		rows, err := tx.Query(ctx, `SELECT session_seq, `+executionEventColumns+` FROM execution_events
+		// The latest sequence and the page go to the database together, and
+		// are read from the one snapshot of this transaction.
+		batch := &pgx.Batch{}
+		batch.Queue(`SELECT greatest(
+				(SELECT coalesce(max(session_seq), 0) FROM execution_events WHERE namespace = $1 AND session_name = $2),
+				(SELECT coalesce(max(latest_seq), 0) FROM execution_event_session_sequences
+					WHERE namespace = $1 AND session_name = $2))`,
+			filter.Namespace, filter.SessionName)
+		batch.Queue(`SELECT session_seq, `+executionEventColumns+` FROM execution_events
 			WHERE namespace = $1 AND session_name = $2 AND session_seq > $3`+typed+`
 			ORDER BY session_seq
 			LIMIT $4`, args...)
+		results := tx.SendBatch(ctx, batch)
+		defer func() { _ = results.Close() }()
+		if err := results.QueryRow().Scan(&latest); err != nil {
+			return fmt.Errorf("read the latest session execution event sequence: %w", err)
+		}
+		rows, err := results.Query()
 		if err != nil {
 			return fmt.Errorf("list session execution events: %w", err)
 		}
 		defer rows.Close()
+		var sessionSeq int64
+		scanner := newExecutionEventScanner(&sessionSeq)
 		for rows.Next() {
-			var sessionSeq int64
-			event, err := scanExecutionEvent(rows, &sessionSeq)
+			event, err := scanner.scan(rows)
 			if err != nil {
 				return err
 			}
@@ -579,8 +587,9 @@ func detachSessionExecutionEvents(ctx context.Context, tx pgx.Tx, namespace, nam
 func scanExecutionEvents(rows pgx.Rows) ([]storagev1.ExecutionEvent, error) {
 	defer rows.Close()
 	var events []storagev1.ExecutionEvent
+	scanner := newExecutionEventScanner()
 	for rows.Next() {
-		event, err := scanExecutionEvent(rows)
+		event, err := scanner.scan(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -592,31 +601,49 @@ func scanExecutionEvents(rows pgx.Rows) ([]storagev1.ExecutionEvent, error) {
 	return events, nil
 }
 
-// scanExecutionEvent reads an event in executionEventColumns order, after
-// the destinations of any leading columns.
-func scanExecutionEvent(rows pgx.Rows, leading ...any) (storagev1.ExecutionEvent, error) {
-	var event storagev1.ExecutionEvent
-	var content []byte
-	var truncation *string
-	var createdAt string
-	dest := append(append([]any(nil), leading...), &event.ID, &event.Namespace, &event.StreamType, &event.StreamID, &event.Seq, &event.Type,
-		&event.Severity, &event.TaskName, &event.SessionName, &event.AgentName, &event.ToolName, &event.ToolCallID,
-		&event.Summary, &content, &event.ContentText, &truncation, &createdAt)
-	if err := rows.Scan(dest...); err != nil {
+// executionEventScanner reads the events of a result in
+// executionEventColumns order, after any leading columns, into one set of
+// destinations that it builds once for all rows.
+type executionEventScanner struct {
+	event      storagev1.ExecutionEvent
+	content    []byte
+	truncation *string
+	createdAt  string
+	dest       []any
+}
+
+// newExecutionEventScanner returns a scanner whose rows begin with the
+// columns that leading receives.
+func newExecutionEventScanner(leading ...any) *executionEventScanner {
+	s := &executionEventScanner{}
+	s.dest = append(append(make([]any, 0, len(leading)+17), leading...),
+		&s.event.ID, &s.event.Namespace, &s.event.StreamType, &s.event.StreamID, &s.event.Seq, &s.event.Type,
+		&s.event.Severity, &s.event.TaskName, &s.event.SessionName, &s.event.AgentName, &s.event.ToolName,
+		&s.event.ToolCallID, &s.event.Summary, &s.content, &s.event.ContentText, &s.truncation, &s.createdAt)
+	return s
+}
+
+// scan reads the event of the row that rows is on.
+func (s *executionEventScanner) scan(rows pgx.Rows) (storagev1.ExecutionEvent, error) {
+	// An event keeps the content it was read with, so the next row must not
+	// be read into the same bytes.
+	s.event, s.content, s.truncation = storagev1.ExecutionEvent{}, nil, nil
+	if err := rows.Scan(s.dest...); err != nil {
 		return storagev1.ExecutionEvent{}, fmt.Errorf("read an execution event: %w", err)
 	}
-	if len(content) > 0 {
-		event.Content = content
+	event := s.event
+	if len(s.content) > 0 {
+		event.Content = s.content
 	}
-	if truncation != nil && strings.TrimSpace(*truncation) != "" {
+	if s.truncation != nil && strings.TrimSpace(*s.truncation) != "" {
 		var decoded storagev1.ExecutionEventTruncation
-		if err := json.Unmarshal([]byte(*truncation), &decoded); err != nil {
+		if err := json.Unmarshal([]byte(*s.truncation), &decoded); err != nil {
 			return storagev1.ExecutionEvent{}, fmt.Errorf("decode execution event truncation metadata: %w", err)
 		}
 		event.Truncation = &decoded
 	}
 	var err error
-	if event.CreatedAt, err = decodeTime(createdAt); err != nil {
+	if event.CreatedAt, err = decodeTime(s.createdAt); err != nil {
 		return storagev1.ExecutionEvent{}, err
 	}
 	return event, nil
