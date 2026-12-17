@@ -55,16 +55,15 @@ func (s *Store) SendMessage(ctx context.Context, msg *storagev1.Message) error {
 			if err != nil {
 				return sentMessage{}, err
 			}
-			// The ID is taken last, so the counter row is held only from here
-			// to the commit.
+			// The ID is taken last, in the statement that inserts the message,
+			// so the counter row is held only from there to the commit.
 			sent := sentMessage{CreatedAt: createdAt}
-			if err := tx.QueryRow(ctx, `UPDATE message_ids SET last_id = last_id + 1 RETURNING last_id`).Scan(&sent.ID); err != nil {
-				return sentMessage{}, fmt.Errorf("assign a message ID: %w", err)
-			}
-			if _, err := tx.Exec(ctx, `INSERT INTO messages (id, namespace, from_task, to_task, parent_task, content, created_at)
-				VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-				sent.ID, request.Namespace, request.FromTask, request.ToTask, request.ParentTask, request.Content, stored,
-			); err != nil {
+			if err := tx.QueryRow(ctx, `WITH assigned AS (UPDATE message_ids SET last_id = last_id + 1 RETURNING last_id)
+				INSERT INTO messages (id, namespace, from_task, to_task, parent_task, content, created_at)
+				SELECT assigned.last_id, $1, $2, $3, $4, $5, $6 FROM assigned
+				RETURNING id`,
+				request.Namespace, request.FromTask, request.ToTask, request.ParentTask, request.Content, stored,
+			).Scan(&sent.ID); err != nil {
 				return sentMessage{}, fmt.Errorf("send the message: %w", err)
 			}
 			return sent, nil

@@ -56,7 +56,8 @@ func TestMessageIDsFollowCommitOrder(t *testing.T) {
 	require.NoError(t, store.SendMessage(writeContext(t, store, epoch, "SendMessage"), probe))
 
 	// Another session holds an uncommitted row with the next ID, so the
-	// first send stops at its insert after it has taken that ID.
+	// first send stops at its insert after it has taken that ID in the same
+	// statement.
 	tx, err := datasetConn(t, store).Begin(t.Context())
 	require.NoError(t, err)
 	_, err = tx.Exec(t.Context(), `INSERT INTO messages (id, namespace, from_task, to_task, parent_task, content, created_at)
@@ -67,7 +68,7 @@ func TestMessageIDsFollowCommitOrder(t *testing.T) {
 	firstSent := sendInBackground(t, store, epoch, first)
 	waitForLockWaiter(t, store, "INSERT INTO messages")
 	secondSent := sendInBackground(t, store, epoch, second)
-	waitUntilBlockedOrDone(t, store, "UPDATE message_ids", func() bool { return len(secondSent) > 0 })
+	waitUntilWaitingOrDone(t, store, "UPDATE message_ids", 2, func() bool { return len(secondSent) > 0 })
 	overtook := len(secondSent) > 0
 
 	require.NoError(t, tx.Rollback(t.Context()))
