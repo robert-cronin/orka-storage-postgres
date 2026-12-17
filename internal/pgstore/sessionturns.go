@@ -660,20 +660,32 @@ func appendTurnTranscript(
 	if request.UserMessageID != "" {
 		messages = []message{{request.UserMessageID, "user", userPrompt}, messages[0]}
 	}
+	// Both messages go in one round trip, each as its own statement, so the
+	// second takes its order after the first.
+	batch := &pgx.Batch{}
 	for _, msg := range messages {
-		inserted, err := tx.Exec(ctx, `INSERT INTO session_messages (namespace, session_name, message_id, sort_order,
+		batch.Queue(`INSERT INTO session_messages (namespace, session_name, message_id, sort_order,
 				role, content, metadata_json, created_at)
 			SELECT $1, $2, $3, COALESCE(max(sort_order), 0) + 2, $4, $5, '{}', $6
 			FROM session_messages WHERE namespace = $1 AND session_name = $2
 			ON CONFLICT DO NOTHING`,
 			request.Namespace, request.SessionName, msg.id, msg.role, msg.content, createdAt)
+	}
+	results := tx.SendBatch(ctx, batch)
+	for _, msg := range messages {
+		inserted, err := results.Exec()
 		if err != nil {
+			_ = results.Close()
 			return 0, fmt.Errorf("append to session %s/%s: %w", request.Namespace, request.SessionName, err)
 		}
 		if inserted.RowsAffected() != 1 {
+			_ = results.Close()
 			return 0, storagev1.ConflictErrorf("session %s/%s already has transcript message %q",
 				request.Namespace, request.SessionName, msg.id)
 		}
+	}
+	if err := results.Close(); err != nil {
+		return 0, fmt.Errorf("append to session %s/%s: %w", request.Namespace, request.SessionName, err)
 	}
 	return len(messages), nil
 }

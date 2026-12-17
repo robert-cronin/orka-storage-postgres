@@ -159,80 +159,116 @@ func encodeSessionMessage(msg storagev1.SessionMessage, now time.Time) (encodedM
 	return encoded, nil
 }
 
+// insertSessionMessageStatement inserts one message unless its ID or its
+// order is already in the transcript, and returns one row for an inserted
+// message, the stored message for an ID already there, and no row for an
+// order that another message holds. A message without an order ($4 not
+// positive) takes the next even order after the transcript's last, which
+// includes the messages the statements before it inserted.
+const insertSessionMessageStatement = `WITH inserted AS (
+		INSERT INTO session_messages (namespace, session_name, message_id, sort_order, role,
+			content, name, input, tool_calls, tool_call_id, source_type, source_ref, metadata_json, created_at)
+		SELECT $1, $2, $3, CASE WHEN $4::bigint > 0 THEN $4::bigint ELSE COALESCE(max(sort_order), 0) + 2 END,
+			$5, $6, $7, $8, $9, $10, $11, $12, $13, $14
+		FROM session_messages WHERE namespace = $1 AND session_name = $2
+		ON CONFLICT DO NOTHING
+		RETURNING sort_order
+	)
+	SELECT true, sort_order, NULL::text, NULL::text, NULL::text, NULL::text, NULL::text, NULL::text, NULL::text,
+		NULL::text, NULL::text, NULL::text
+	FROM inserted
+	UNION ALL
+	SELECT false, sort_order, role, content, name, input, tool_calls, tool_call_id, source_type, source_ref,
+		metadata_json, created_at::text
+	FROM session_messages
+	WHERE namespace = $1 AND session_name = $2 AND message_id = $3 AND NOT EXISTS (SELECT 1 FROM inserted)`
+
 // insertSessionMessages inserts the messages not already stored and returns
 // how many it inserted. A message without an order takes the next even
 // order after the transcript's last. The caller holds the Session's row.
+//
+// The messages go to the database in one round trip, each as its own
+// statement, and are judged in order: a message stored already is accepted
+// when the stored one matches it.
 func insertSessionMessages(
 	ctx context.Context, tx pgx.Tx, namespace, name string, messages []storagev1.SessionMessage, now time.Time,
 ) (int, error) {
 	if len(messages) == 0 {
 		return 0, nil
 	}
-	var lastOrder int64
-	if err := tx.QueryRow(ctx, `SELECT COALESCE(max(sort_order), 0) FROM session_messages
-		WHERE namespace = $1 AND session_name = $2`, namespace, name).Scan(&lastOrder); err != nil {
-		return 0, fmt.Errorf("read the transcript order of session %s/%s: %w", namespace, name, err)
+	// A message that cannot be encoded is refused after the messages before
+	// it have been judged, as when each was sent on its own.
+	var encodeErr error
+	encoded := make([]encodedMessage, 0, len(messages))
+	batch := &pgx.Batch{}
+	for _, msg := range messages {
+		next, err := encodeSessionMessage(msg, now)
+		if err != nil {
+			encodeErr = err
+			break
+		}
+		encoded = append(encoded, next)
+		batch.Queue(insertSessionMessageStatement,
+			namespace, name, next.id, next.order, msg.Role, msg.Content, next.name, next.input,
+			next.toolCalls, next.toolCallID, msg.SourceType, msg.SourceRef, next.metadata, next.createdAt)
 	}
 	inserted := 0
-	for _, msg := range messages {
-		encoded, err := encodeSessionMessage(msg, now)
-		if err != nil {
-			return 0, err
+	if len(encoded) > 0 {
+		results := tx.SendBatch(ctx, batch)
+		for i := range encoded {
+			added, err := readInsertedSessionMessage(results, namespace, name, messages[i], encoded[i])
+			if err != nil {
+				_ = results.Close()
+				return 0, err
+			}
+			if added {
+				inserted++
+			}
 		}
-		if encoded.order <= 0 {
-			encoded.order = lastOrder + 2
-		}
-		result, err := tx.Exec(ctx, `INSERT INTO session_messages (namespace, session_name, message_id, sort_order, role,
-				content, name, input, tool_calls, tool_call_id, source_type, source_ref, metadata_json, created_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
-			ON CONFLICT DO NOTHING`,
-			namespace, name, encoded.id, encoded.order, msg.Role, msg.Content, encoded.name, encoded.input,
-			encoded.toolCalls, encoded.toolCallID, msg.SourceType, msg.SourceRef, encoded.metadata, encoded.createdAt)
-		if err != nil {
+		if err := results.Close(); err != nil {
 			return 0, fmt.Errorf("append to session %s/%s: %w", namespace, name, err)
 		}
-		if result.RowsAffected() == 1 {
-			inserted++
-			lastOrder = max(lastOrder, encoded.order)
-			continue
-		}
-		if err := matchStoredMessage(ctx, tx, namespace, name, msg, encoded); err != nil {
-			return 0, err
-		}
+	}
+	if encodeErr != nil {
+		return 0, encodeErr
 	}
 	return inserted, nil
 }
 
-// matchStoredMessage accepts a message that the insert found stored already
-// when the stored one matches it: ErrDuplicateMismatch when its ID holds
-// other content, ErrConflict when its order belongs to another message.
-func matchStoredMessage(
-	ctx context.Context, tx pgx.Tx, namespace, name string, msg storagev1.SessionMessage, encoded encodedMessage,
-) error {
+// readInsertedSessionMessage reads the next result of a batch of
+// insertSessionMessageStatement and reports whether it inserted msg. A
+// message that the insert found stored already is accepted when the stored
+// one matches it: it is ErrDuplicateMismatch when its ID holds other
+// content, and ErrConflict when its order belongs to another message.
+func readInsertedSessionMessage(
+	results pgx.BatchResults, namespace, name string, msg storagev1.SessionMessage, encoded encodedMessage,
+) (bool, error) {
+	var inserted bool
 	var order int64
-	var role, content, sourceType, sourceRef, metadata, createdAt string
+	var role, content, sourceType, sourceRef, metadata, createdAt *string
 	var storedName, input, toolCalls, toolCallID *string
-	err := tx.QueryRow(ctx, `SELECT sort_order, role, content, name, input, tool_calls, tool_call_id,
-			source_type, source_ref, metadata_json, created_at
-		FROM session_messages WHERE namespace = $1 AND session_name = $2 AND message_id = $3`,
-		namespace, name, encoded.id).Scan(&order, &role, &content, &storedName, &input, &toolCalls, &toolCallID,
+	err := results.QueryRow().Scan(&inserted, &order, &role, &content, &storedName, &input, &toolCalls, &toolCallID,
 		&sourceType, &sourceRef, &metadata, &createdAt)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return storagev1.ConflictErrorf("transcript order %d of session %s/%s holds another message", encoded.order, namespace, name)
+		return false, storagev1.ConflictErrorf("transcript order %d of session %s/%s holds another message", encoded.order, namespace, name)
 	}
 	if err != nil {
-		return fmt.Errorf("read message %q of session %s/%s: %w", encoded.id, namespace, name, err)
+		return false, fmt.Errorf("append to session %s/%s: %w", namespace, name, err)
 	}
-	matches := (msg.Order <= 0 || order == msg.Order) && role == msg.Role && content == msg.Content &&
+	if inserted {
+		return true, nil
+	}
+	matches := (msg.Order <= 0 || order == msg.Order) && equalOptional(role, &msg.Role) && equalOptional(content, &msg.Content) &&
 		equalOptional(storedName, encoded.name) && equalOptional(input, encoded.input) &&
 		equalOptional(toolCalls, encoded.toolCalls) && equalOptional(toolCallID, encoded.toolCallID) &&
-		sourceType == msg.SourceType && sourceRef == msg.SourceRef && metadata == encoded.metadata &&
-		(msg.Timestamp.IsZero() || createdAt == encoded.createdAt)
+		equalOptional(sourceType, &msg.SourceType) && equalOptional(sourceRef, &msg.SourceRef) &&
+		equalOptional(metadata, &encoded.metadata) &&
+		(msg.Timestamp.IsZero() || equalOptional(createdAt, &encoded.createdAt))
 	if !matches {
-		return fmt.Errorf("%w: session message %q of session %s/%s was stored with other content",
+		return false, fmt.Errorf("%w: session message %q of session %s/%s was stored with other content",
 			storagev1.ErrDuplicateMismatch, encoded.id, namespace, name)
 	}
-	return nil
+	return false, nil
 }
 
 func equalOptional(stored, want *string) bool {
