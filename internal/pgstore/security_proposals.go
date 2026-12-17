@@ -356,28 +356,27 @@ func (s *Store) BindPatchProposalPublicationEvidence(ctx context.Context, p *sto
 	return err
 }
 
+// ListPatchProposals implements storagev1.SecurityStore: the proposals of a
+// finding's canonical finding and of every duplicate of it, newest first.
+// The canonical finding is the one findingID duplicates, or findingID itself.
+// One statement resolves it and reads the proposals by their finding IDs, so
+// the scan of security_patch_proposals_finding is bounded by those IDs.
 func (s *Store) ListPatchProposals(ctx context.Context, namespace, findingID string) ([]storagev1.PatchProposal, error) {
+	duplicates := `SELECT id FROM security_findings
+		WHERE namespace=$1 AND duplicate_of=(SELECT id FROM canonical)`
+	if findingID != "" {
+		// The canonical ID of a finding with an ID is not empty, so the
+		// duplicates are among the findings that duplicate anything.
+		duplicates += ` AND duplicate_of<>''`
+	}
+	query := `WITH canonical AS MATERIALIZED (
+			SELECT COALESCE(NULLIF((SELECT duplicate_of FROM security_findings WHERE namespace=$1 AND id=$2), ''), $2) AS id)
+		SELECT ` + proposalColumns + ` FROM security_patch_proposals
+		WHERE namespace=$1 AND finding_id = ANY(ARRAY(SELECT id FROM canonical) || ARRAY(` + duplicates + `))
+		ORDER BY created_at DESC,id DESC`
 	var values []storagev1.PatchProposal
 	err := s.read(ctx, "ListPatchProposals", func(ctx context.Context, tx pgx.Tx) error {
-		canonical := findingID
-		var alias string
-		err := tx.QueryRow(ctx, `SELECT duplicate_of FROM security_findings WHERE namespace=$1 AND id=$2`, namespace, findingID).
-			Scan(&alias)
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			return err
-		}
-		if alias != "" {
-			canonical = alias
-		}
-		rows, err := tx.Query(
-			ctx,
-			`SELECT `+proposalColumns+` FROM security_patch_proposals WHERE namespace=$1 AND (finding_id=$2 OR finding_id IN (SELECT id
-    FROM security_findings WHERE namespace=$3 AND duplicate_of=$4)) ORDER BY created_at DESC,id DESC`,
-			namespace,
-			canonical,
-			namespace,
-			canonical,
-		)
+		rows, err := tx.Query(ctx, query, namespace, findingID)
 		if err != nil {
 			return err
 		}
