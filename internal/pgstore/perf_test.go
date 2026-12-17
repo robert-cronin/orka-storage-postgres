@@ -8,7 +8,8 @@ package pgstore_test
 //
 // TestPerfSeed seeds a dataset through the provider's own write methods,
 // TestPerfDashboard times dashboard reads on it, TestPerfConcurrentTasks runs
-// concurrent Task lifecycles against a Store with a bounded main pool, and
+// concurrent Task lifecycles against a Store with a bounded main pool,
+// TestPerfMixed runs them with dashboard readers on the same Store, and
 // TestPerfExplain prints EXPLAIN (ANALYZE, BUFFERS) plans of the provider's
 // statements or of any SQL; perfExplain is the helper for a statement of a
 // test's own. Run without -race: the detector's overhead would be what is
@@ -17,8 +18,15 @@ package pgstore_test
 // Every schema the harness creates is named perf_..., and it drops no other.
 // Without ORKA_PERF_KEEP the seeded schema is dropped when the test ends.
 //
+// Beside its tables each test prints every row on a line of its own that
+// starts "PERFCSV,", for a script that compares two runs: see perfCSVTable.
+// The harness calls only the provider's contract methods and follows the
+// cursors a list returns, so one harness measures the provider before and
+// after a change to how it stores or pages its records.
+//
 // Knobs, all optional:
 //
+//	ORKA_PERF_LABEL               the run's name in its PERFCSV rows, such as before or after (default run)
 //	ORKA_PERF_SCALE               dataset size; 1 is 2,000 Tasks and 50,000 findings (default 1)
 //	ORKA_PERF_KEEP                1 keeps the seeded schema, perf_seed_s<scale>, and reuses it
 //	ORKA_PERF_SCHEMA              the seeded schema's name instead; must start with perf_
@@ -29,11 +37,21 @@ package pgstore_test
 //	                              them (default), or random
 //	ORKA_PERF_ITERATIONS          timed iterations of each dashboard read (default 50)
 //	ORKA_PERF_WARMUP              untimed iterations before them (default 6)
+//	ORKA_PERF_DEEP_ROWS           how many records come before a list's deep page (default 5000)
+//	ORKA_PERF_WALK_ITERATIONS     timed walks from a list's first page to its deep page (default 5)
+//	ORKA_PERF_READS               the dashboard reads to make: parts of their names, split by ";" (default all)
 //	ORKA_PERF_EXPLAIN             1 makes TestPerfDashboard print every read's plans
-//	ORKA_PERF_CONCURRENCY         goroutines of TestPerfConcurrentTasks, a comma list (default 64)
+//	ORKA_PERF_CONCURRENCY         goroutines running Task lifecycles, a comma list of levels (default 64)
 //	ORKA_PERF_MAXCONNS            main pool size (default 16)
 //	ORKA_PERF_DURATION            the measured window of each concurrency level (default 10s)
 //	ORKA_PERF_NAMESPACES          namespaces the concurrent Tasks share (default 4)
+//	ORKA_PERF_FENCE_READS         share of a worker's fenced writes that resolve and check the Task data
+//	                              fence first, as Orka does before each: 0 to 1 (default 1)
+//	ORKA_PERF_CLEANUP             0 leaves out the Job revocation and the deletion of the Task's data that
+//	                              end each concurrent lifecycle (default 1)
+//	ORKA_PERF_READERS             goroutines of TestPerfMixed that repeat dashboard reads (default 4)
+//	ORKA_PERF_IDLE                how long they read before the Tasks start, for the idle latency; 0 skips
+//	                              it (default 5s)
 //	ORKA_PERF_EMPTY               1 runs TestPerfConcurrentTasks on an empty dataset
 //	ORKA_PERF_EXPLAIN_SQL         SQL for TestPerfExplain, literals inline
 //	ORKA_PERF_EXPLAIN_READ        dashboard reads TestPerfExplain explains: parts of their names, split by ";"
@@ -72,7 +90,7 @@ import (
 
 // perfSeedVersion changes when the seeded data's shape does, so a kept
 // schema seeded by an older harness is seeded again.
-const perfSeedVersion = 2
+const perfSeedVersion = 3
 
 const (
 	perfSchemaPrefix = "perf_"
@@ -97,24 +115,36 @@ const (
 
 // perfConfig is the harness configuration, read from the environment.
 type perfConfig struct {
-	scale         float64
-	keep          bool
-	schema        string
-	seedWorkers   int
-	seedPerNS     int
-	seedSync      bool
-	randomOpIDs   bool
-	iterations    int
-	warmup        int
-	explain       bool
-	concurrency   []int
-	maxConns      int32
-	duration      time.Duration
-	namespaces    int
-	empty         bool
-	explainSQL    string
-	explainReads  []string
-	explainWrites bool
+	scale          float64
+	keep           bool
+	schema         string
+	seedWorkers    int
+	seedPerNS      int
+	seedSync       bool
+	randomOpIDs    bool
+	iterations     int
+	warmup         int
+	deepRows       int
+	walkIterations int
+	reads          []string
+	explain        bool
+	concurrency    []int
+	maxConns       int32
+	duration       time.Duration
+	namespaces     int
+	fenceReads     float64
+	cleanup        bool
+	readers        int
+	idle           time.Duration
+	empty          bool
+	explainSQL     string
+	explainReads   []string
+	explainWrites  bool
+}
+
+// lifecycle is the Task lifecycle the concurrency levels run.
+func (c perfConfig) lifecycle() perfLifecycle {
+	return perfLifecycle{mix: perfDefaultMix, fenceReads: c.fenceReads, cleanup: c.cleanup}
 }
 
 // perfLoadConfig skips t unless the harness is enabled, and reads its
@@ -125,28 +155,35 @@ func perfLoadConfig(t *testing.T) perfConfig {
 		t.Skip("set ORKA_PERF=1 to run the performance harness")
 	}
 	cfg := perfConfig{
-		scale:         perfEnvFloat(t, "ORKA_PERF_SCALE", 1),
-		keep:          os.Getenv("ORKA_PERF_KEEP") == "1",
-		schema:        os.Getenv("ORKA_PERF_SCHEMA"),
-		seedWorkers:   perfEnvInt(t, "ORKA_PERF_SEED_WORKERS", 8),
-		seedPerNS:     perfEnvInt(t, "ORKA_PERF_SEED_PER_NAMESPACE", 2),
-		seedSync:      os.Getenv("ORKA_PERF_SEED_SYNC") == "1",
-		iterations:    perfEnvInt(t, "ORKA_PERF_ITERATIONS", 50),
-		warmup:        perfEnvInt(t, "ORKA_PERF_WARMUP", 6),
-		explain:       os.Getenv("ORKA_PERF_EXPLAIN") == "1",
-		maxConns:      int32(perfEnvInt(t, "ORKA_PERF_MAXCONNS", 16)),
-		namespaces:    perfEnvInt(t, "ORKA_PERF_NAMESPACES", 4),
-		empty:         os.Getenv("ORKA_PERF_EMPTY") == "1",
-		explainSQL:    strings.TrimSpace(os.Getenv("ORKA_PERF_EXPLAIN_SQL")),
-		explainWrites: os.Getenv("ORKA_PERF_EXPLAIN_WRITES") == "1",
-		duration:      10 * time.Second,
+		scale:          perfEnvFloat(t, "ORKA_PERF_SCALE", 1),
+		keep:           os.Getenv("ORKA_PERF_KEEP") == "1",
+		schema:         os.Getenv("ORKA_PERF_SCHEMA"),
+		seedWorkers:    perfEnvInt(t, "ORKA_PERF_SEED_WORKERS", 8),
+		seedPerNS:      perfEnvInt(t, "ORKA_PERF_SEED_PER_NAMESPACE", 2),
+		seedSync:       os.Getenv("ORKA_PERF_SEED_SYNC") == "1",
+		iterations:     perfEnvInt(t, "ORKA_PERF_ITERATIONS", 50),
+		warmup:         perfEnvInt(t, "ORKA_PERF_WARMUP", 6),
+		deepRows:       perfEnvInt(t, "ORKA_PERF_DEEP_ROWS", 5000),
+		walkIterations: perfEnvInt(t, "ORKA_PERF_WALK_ITERATIONS", 5),
+		reads:          perfEnvParts("ORKA_PERF_READS"),
+		explain:        os.Getenv("ORKA_PERF_EXPLAIN") == "1",
+		maxConns:       int32(perfEnvInt(t, "ORKA_PERF_MAXCONNS", 16)),
+		duration:       perfEnvDuration(t, "ORKA_PERF_DURATION", 10*time.Second),
+		namespaces:     perfEnvInt(t, "ORKA_PERF_NAMESPACES", 4),
+		fenceReads:     perfEnvFloat(t, "ORKA_PERF_FENCE_READS", 1),
+		cleanup:        os.Getenv("ORKA_PERF_CLEANUP") != "0",
+		readers:        perfEnvInt(t, "ORKA_PERF_READERS", 4),
+		idle:           perfEnvDuration(t, "ORKA_PERF_IDLE", 5*time.Second),
+		empty:          os.Getenv("ORKA_PERF_EMPTY") == "1",
+		explainSQL:     strings.TrimSpace(os.Getenv("ORKA_PERF_EXPLAIN_SQL")),
+		explainReads:   perfEnvParts("ORKA_PERF_EXPLAIN_READ"),
+		explainWrites:  os.Getenv("ORKA_PERF_EXPLAIN_WRITES") == "1",
 	}
-	if raw := os.Getenv("ORKA_PERF_DURATION"); raw != "" {
-		duration, err := time.ParseDuration(raw)
-		if err != nil || duration <= 0 {
-			t.Fatalf("ORKA_PERF_DURATION %q is not a positive duration", raw)
-		}
-		cfg.duration = duration
+	if cfg.duration == 0 {
+		t.Fatalf("ORKA_PERF_DURATION must be positive")
+	}
+	if cfg.fenceReads < 0 || cfg.fenceReads > 1 {
+		t.Fatalf("ORKA_PERF_FENCE_READS must be between 0 and 1")
 	}
 	for part := range strings.SplitSeq(cmp.Or(os.Getenv("ORKA_PERF_CONCURRENCY"), "64"), ",") {
 		n, err := strconv.Atoi(strings.TrimSpace(part))
@@ -154,11 +191,6 @@ func perfLoadConfig(t *testing.T) perfConfig {
 			t.Fatalf("ORKA_PERF_CONCURRENCY has %q, not a positive integer", part)
 		}
 		cfg.concurrency = append(cfg.concurrency, n)
-	}
-	for part := range strings.SplitSeq(os.Getenv("ORKA_PERF_EXPLAIN_READ"), ";") {
-		if part = strings.TrimSpace(part); part != "" {
-			cfg.explainReads = append(cfg.explainReads, strings.ToLower(part))
-		}
 	}
 	if cfg.scale <= 0 {
 		t.Fatalf("ORKA_PERF_SCALE must be positive")
@@ -202,6 +234,31 @@ func perfEnvFloat(t *testing.T, name string, def float64) float64 {
 	return f
 }
 
+func perfEnvDuration(t *testing.T, name string, def time.Duration) time.Duration {
+	t.Helper()
+	raw := os.Getenv(name)
+	if raw == "" {
+		return def
+	}
+	duration, err := time.ParseDuration(raw)
+	if err != nil || duration < 0 {
+		t.Fatalf("%s %q is not a duration", name, raw)
+	}
+	return duration
+}
+
+// perfEnvParts returns the parts of a variable that names things by parts of
+// their names, split by ";", in lower case.
+func perfEnvParts(name string) []string {
+	var parts []string
+	for part := range strings.SplitSeq(os.Getenv(name), ";") {
+		if part = strings.TrimSpace(part); part != "" {
+			parts = append(parts, strings.ToLower(part))
+		}
+	}
+	return parts
+}
+
 // perfSizes are the record counts of a seeded dataset.
 type perfSizes struct {
 	Tasks         int `json:"tasks"`
@@ -219,19 +276,23 @@ type perfSizes struct {
 	ActionRecords int `json:"actionRecords"`
 	ReviewRecords int `json:"reviewRecords"`
 	MonitorEvents int `json:"monitorEvents"`
+	Proposals     int `json:"proposals"`
+	GatewayEvents int `json:"gatewayEvents"`
 }
 
 // perfSizesFor scales the reference dataset: 2,000 Tasks, each with its
 // Session, 50 execution events, 20 transcript messages, 20 usage
-// observations and a result; 50,000 security findings over 1,500 scan runs;
-// and the records of ten repository monitors.
+// observations and a result; 50,000 security findings over 1,500 scan runs
+// and 1,500 patch proposals; the records of ten repository monitors, 30,000
+// events among them; and 5,000 Gateway events.
 func perfSizesFor(scale float64) perfSizes {
 	scaled := func(n, floor int) int { return max(floor, int(math.Round(float64(n)*scale))) }
 	return perfSizes{
 		Tasks: scaled(2000, 10), Namespaces: 8, Works: 10, Repos: 5,
 		ScanRuns: scaled(1500, 25), Findings: scaled(50000, 100), Slices: scaled(500, 10), Dropped: scaled(3000, 10),
-		Monitors: 10, MonitorRuns: scaled(2000, 20), MonitorItems: scaled(3000, 20), WorkActions: scaled(2000, 20),
-		ActionRecords: scaled(2000, 20), ReviewRecords: scaled(1000, 10), MonitorEvents: scaled(10000, 50),
+		Monitors: 10, MonitorRuns: scaled(2000, 20), MonitorItems: scaled(3000, 20), WorkActions: scaled(8000, 40),
+		ActionRecords: scaled(2000, 20), ReviewRecords: scaled(1000, 10), MonitorEvents: scaled(30000, 150),
+		Proposals: scaled(1500, 30), GatewayEvents: scaled(5000, 100),
 	}
 }
 
@@ -262,6 +323,49 @@ func (m perfMix) usage() int    { return m.cycles }
 
 // writes is the number of write transactions of one lifecycle.
 func (m perfMix) writes() int { return 12 + 2*m.cycles + m.cycles/2 + m.toolPairs() + m.cycles/2 }
+
+// fencedWrites is how many of them the Task's worker makes under a Task
+// data fence: its events and its result.
+func (m perfMix) fencedWrites() int { return 3 + 2*m.cycles + m.toolPairs() }
+
+// perfCleanupWrites is the number of write transactions of a lifecycle's
+// cleanup.
+const perfCleanupWrites = 8
+
+// perfLifecycle is one Task lifecycle: its write mix and what goes around
+// it.
+type perfLifecycle struct {
+	mix perfMix
+	// fenceReads is the share of the worker's fenced writes before which the
+	// Task data fence is resolved and checked, two read transactions. Orka's
+	// API server does so before every write a worker asks for, which is 1.
+	fenceReads float64
+	// cleanup ends the lifecycle as the Task controller ends and deletes a
+	// Task: it revokes the Task's Job and deletes the Task's data.
+	cleanup bool
+}
+
+// perfSeedLifecycle is the lifecycle of a seeded Task. It keeps its data,
+// which the dashboard reads, and reads its fences once.
+var perfSeedLifecycle = perfLifecycle{mix: perfDefaultMix}
+
+// writes is the number of write transactions of one lifecycle.
+func (l perfLifecycle) writes() int {
+	if l.cleanup {
+		return l.mix.writes() + perfCleanupWrites
+	}
+	return l.mix.writes()
+}
+
+func (l perfLifecycle) describe() string {
+	cleanup := "no cleanup"
+	if l.cleanup {
+		cleanup = fmt.Sprintf("%d of them its cleanup", perfCleanupWrites)
+	}
+	return fmt.Sprintf("%d writes (%d events, %d messages, %d usage observations; %s), with two fence reads before %.0f%% of"+
+		" the worker's %d fenced writes", l.writes(), l.mix.events(), l.mix.messages(), l.mix.usage(), cleanup, 100*l.fenceReads,
+		l.mix.fencedWrites())
+}
 
 // perfSeedMeta is what the seeded schema's comment records, so a later run
 // can tell a complete seed of the same shape from anything else.
@@ -525,75 +629,133 @@ func perfSeedOperationIDs(base time.Time, random bool) func() string {
 // perfLabelKey carries the name of the call a statement belongs to.
 type perfLabelKey struct{}
 
+// perfCallKind tells the provider's reads from its writes: write throughput
+// and retries per write count writes only.
+type perfCallKind bool
+
+const (
+	perfWriteCall perfCallKind = false
+	perfReadCall  perfCallKind = true
+)
+
+func (k perfCallKind) String() string {
+	if k == perfReadCall {
+		return "read"
+	}
+	return "write"
+}
+
 // perfRecorder collects call latencies by name. It is used by one goroutine;
 // workers merge theirs when they finish.
 type perfRecorder struct {
-	samples  map[string][]time.Duration
-	failed   map[string]int
-	resent   map[string]int
+	samples map[string][]time.Duration
+	kinds   map[string]perfCallKind
+	failed  map[string]int
+	resent  map[string]int
+	// refused counts the calls a cleanup in the namespace refused with
+	// ErrTaskDataCleanupChanged: the caller resolves its fence and calls again.
+	refused  map[string]int
 	firstErr map[string]error
 	order    []string
-	// window is when the measured window ends, and inWindow the calls that
-	// succeeded before then.
-	window   time.Time
-	inWindow int
+	// window is when the measured window ends, and inWindow and readsInWindow
+	// the writes and the reads that succeeded before then.
+	window        time.Time
+	inWindow      int
+	readsInWindow int
 }
 
 func perfNewRecorder() *perfRecorder {
-	return &perfRecorder{samples: map[string][]time.Duration{}, failed: map[string]int{}, resent: map[string]int{},
-		firstErr: map[string]error{}}
+	return &perfRecorder{samples: map[string][]time.Duration{}, kinds: map[string]perfCallKind{}, failed: map[string]int{},
+		resent: map[string]int{}, refused: map[string]int{}, firstErr: map[string]error{}}
 }
 
-func (r *perfRecorder) seen(name string) {
+func (r *perfRecorder) seen(name string, kind perfCallKind) {
 	if _, ok := r.samples[name]; !ok {
 		r.samples[name] = nil
+		r.kinds[name] = kind
 		r.order = append(r.order, name)
 	}
 }
 
-// time runs fn as one call named name. A failed call counts as failed and
-// adds no sample.
-func (r *perfRecorder) time(name string, fn func() error) error {
-	r.seen(name)
+// fail counts one failed call of name.
+func (r *perfRecorder) fail(name string, err error) {
+	r.failed[name]++
+	if r.firstErr[name] == nil {
+		r.firstErr[name] = err
+	}
+}
+
+// time runs fn as one call named name. A failed call counts as failed, or as
+// refused when a cleanup refused it, and adds no sample.
+func (r *perfRecorder) time(kind perfCallKind, name string, fn func() error) error {
+	r.seen(name, kind)
 	start := time.Now()
 	err := fn()
 	end := time.Now()
 	if err != nil {
-		r.failed[name]++
-		if r.firstErr[name] == nil {
-			r.firstErr[name] = err
+		if errors.Is(err, storagev1.ErrTaskDataCleanupChanged) {
+			r.refused[name]++
+		} else {
+			r.fail(name, err)
 		}
 		return fmt.Errorf("%s: %w", name, err)
 	}
 	r.samples[name] = append(r.samples[name], end.Sub(start))
 	if end.Before(r.window) {
-		r.inWindow++
+		if kind == perfReadCall {
+			r.readsInWindow++
+		} else {
+			r.inWindow++
+		}
 	}
 	return nil
 }
 
 func (r *perfRecorder) merge(other *perfRecorder) {
 	for _, name := range other.order {
-		r.seen(name)
+		r.seen(name, other.kinds[name])
 		r.samples[name] = append(r.samples[name], other.samples[name]...)
 		r.failed[name] += other.failed[name]
 		r.resent[name] += other.resent[name]
+		r.refused[name] += other.refused[name]
 		if r.firstErr[name] == nil {
 			r.firstErr[name] = other.firstErr[name]
 		}
 	}
 	r.inWindow += other.inWindow
+	r.readsInWindow += other.readsInWindow
 }
 
-// calls returns how many calls succeeded, how many failed and how many
-// times a call was sent again.
-func (r *perfRecorder) calls() (ok, failed, resent int) {
+// perfCalls are the totals of one kind of call.
+type perfCalls struct {
+	ok, failed, resent, refused int
+}
+
+// calls returns how many calls of kind succeeded, how many failed, how many
+// times one was sent again and how many times a cleanup refused one.
+func (r *perfRecorder) calls(kind perfCallKind) perfCalls {
+	var total perfCalls
 	for _, name := range r.order {
-		ok += len(r.samples[name])
-		failed += r.failed[name]
-		resent += r.resent[name]
+		if r.kinds[name] != kind {
+			continue
+		}
+		total.ok += len(r.samples[name])
+		total.failed += r.failed[name]
+		total.resent += r.resent[name]
+		total.refused += r.refused[name]
 	}
-	return ok, failed, resent
+	return total
+}
+
+// all returns every sample of the calls of kind.
+func (r *perfRecorder) all(kind perfCallKind) []time.Duration {
+	var samples []time.Duration
+	for _, name := range r.order {
+		if r.kinds[name] == kind {
+			samples = append(samples, r.samples[name]...)
+		}
+	}
+	return samples
 }
 
 // perfSummary is the distribution of a set of latencies.
@@ -624,6 +786,69 @@ func perfMS(d time.Duration) string {
 	return strconv.FormatFloat(float64(d)/float64(time.Millisecond), 'f', 2, 64)
 }
 
+// perfLabel names this run in every machine-readable row: ORKA_PERF_LABEL,
+// such as before or after.
+var perfLabel = perfCSVField(cmp.Or(os.Getenv("ORKA_PERF_LABEL"), "run"))
+
+// perfCSVTable is one machine-readable result table. Each of its rows is
+// printed on a line of its own: "PERFCSV," then the table's name, the run's
+// label and the row's fields, after one line that starts "#PERFCSV," and
+// names the columns. The lines go to standard output, where t.Log would
+// indent them, so go test shows them with -v. A row names what it measured
+// and never the schema or the run, so two runs' rows match line for line.
+type perfCSVTable struct {
+	name    string
+	columns string
+	header  sync.Once
+}
+
+var (
+	perfSeedPhaseCSV = &perfCSVTable{name: "seed_phase",
+		columns: "scale,phase,records,writes,seconds,writes_per_s,provider_retries,resent"}
+	perfTableCSV  = &perfCSVTable{name: "table", columns: "scale,table,rows,table_bytes,index_bytes"}
+	perfMethodCSV = &perfCSVTable{name: "method",
+		columns: "test,level,method,kind,ok,failed,resent,refused,mean_ms,p50_ms,p95_ms,p99_ms,max_ms"}
+	perfDashboardCSV = &perfCSVTable{name: "dashboard",
+		columns: "scale,read,records,calls,iterations,p50_ms,p95_ms,p99_ms,max_ms,mean_ms,note"}
+	perfLevelCSV = &perfCSVTable{name: "level",
+		columns: "test,scale,dataset,goroutines,readers,maxconns,namespaces,window_s,fence_read_share,cleanup,lifecycle_writes," +
+			"writes_per_s,lifecycles_per_s,lifecycles_done,lifecycles_failed,lifecycle_p50_ms,lifecycle_p95_ms,lifecycle_p99_ms," +
+			"cleanup_p50_ms,cleanup_p99_ms,writes,failed_writes,resent,refused,fence_reads,provider_retries,retries_per_write," +
+			"acquires,acquires_waited_pct,mean_acquire_ms,reads_per_s,reads,failed_reads,read_p50_ms,read_p95_ms,read_p99_ms," +
+			"idle_read_p50_ms,idle_read_p95_ms,idle_read_p99_ms"}
+	perfMixedReadCSV = &perfCSVTable{name: "mixed_read",
+		columns: "scale,goroutines,readers,read,n,failed,p50_ms,p95_ms,p99_ms,max_ms,idle_n,idle_p50_ms,idle_p95_ms"}
+	perfExplainCSV = &perfCSVTable{name: "explain", columns: "title,statement,execution_ms,generic_plan"}
+)
+
+// perfCSVField renders one field of a row: a duration in milliseconds, and
+// no comma or line break, which would split it.
+func perfCSVField(field any) string {
+	var text string
+	switch v := field.(type) {
+	case time.Duration:
+		text = perfMS(v)
+	case float64:
+		text = strconv.FormatFloat(v, 'f', 2, 64)
+	default:
+		text = fmt.Sprint(v)
+	}
+	return strings.Join(strings.Fields(strings.ReplaceAll(text, ",", ";")), " ")
+}
+
+// row prints one row of the table.
+func (c *perfCSVTable) row(fields ...any) {
+	if want := strings.Count(c.columns, ",") + 1; len(fields) != want {
+		panic(fmt.Sprintf("a %s row has %d fields, its header %d", c.name, len(fields), want))
+	}
+	c.header.Do(func() { fmt.Printf("#PERFCSV,%s,label,%s\n", c.name, c.columns) })
+	parts := make([]string, len(fields))
+	for i, field := range fields {
+		parts[i] = perfCSVField(field)
+	}
+	fmt.Printf("PERFCSV,%s,%s,%s\n", c.name, perfLabel, strings.Join(parts, ","))
+}
+
 // perfTable renders rows under header, aligned.
 func perfTable(header string, rows []string) string {
 	var b strings.Builder
@@ -636,17 +861,20 @@ func perfTable(header string, rows []string) string {
 	return b.String()
 }
 
-// perfLatencyTable renders the latency distribution of every recorded name.
-// A call's latency runs from its first attempt to its success, so it holds
-// the provider's own retries and every time the call was sent again.
-func perfLatencyTable(r *perfRecorder) string {
+// perfLatencyTable renders the latency distribution of every recorded name,
+// and prints each as a row of the method table, for test at level. A call's
+// latency runs from its first attempt to its success, so it holds the
+// provider's own retries and every time the call was sent again.
+func perfLatencyTable(r *perfRecorder, test string, level any) string {
 	rows := make([]string, 0, len(r.order))
 	for _, name := range r.order {
 		s := perfSummarize(r.samples[name])
-		rows = append(rows, fmt.Sprintf("%s\t%d\t%d\t%d\t%s\t%s\t%s\t%s\t%s", name, s.n, r.failed[name], r.resent[name],
-			perfMS(s.mean), perfMS(s.p50), perfMS(s.p95), perfMS(s.p99), perfMS(s.max)))
+		rows = append(rows, fmt.Sprintf("%s\t%s\t%d\t%d\t%d\t%d\t%s\t%s\t%s\t%s\t%s", name, r.kinds[name], s.n, r.failed[name],
+			r.resent[name], r.refused[name], perfMS(s.mean), perfMS(s.p50), perfMS(s.p95), perfMS(s.p99), perfMS(s.max)))
+		perfMethodCSV.row(test, level, name, r.kinds[name], s.n, r.failed[name], r.resent[name], r.refused[name], s.mean, s.p50,
+			s.p95, s.p99, s.max)
 	}
-	return perfTable("method\tok\tfailed\tsent again\tmean ms\tp50 ms\tp95 ms\tp99 ms\tmax ms", rows)
+	return perfTable("method\tkind\tok\tfailed\tsent again\trefused\tmean ms\tp50 ms\tp95 ms\tp99 ms\tmax ms", rows)
 }
 
 // perfErrorKinds renders the first error of every name that failed.
@@ -692,6 +920,12 @@ type perfTask struct {
 	// turn makes the Task run under a Session turn record, finalized with
 	// CommitSealedSessionTurnFinalization, instead of releasing its lock.
 	turn bool
+}
+
+// job is the identity of the Job that runs the Task: its worker's writes
+// name it in their fence, and the Task's end revokes it.
+func (task perfTask) job() storagev1.TaskJobIdentity {
+	return storagev1.TaskJobIdentity{Namespace: task.namespace, TaskUID: task.uid, JobUID: "job-" + task.uid}
 }
 
 func perfNamespace(i int) string { return fmt.Sprintf("perf-ns-%02d", i) }
@@ -782,13 +1016,101 @@ func perfMessages(task perfTask, cycle int) []storagev1.SessionMessage {
 	}
 }
 
+// perfAccess makes the writes of one Task's worker as Orka's API server
+// makes a worker's request (withTaskDataAccess in Orka's storage client): it
+// resolves the Task data fence of the write's scope, which registers a
+// Task's own fence the first time, names the Task's Job in the fence, checks
+// it, and writes under it. Resolving and checking are two read transactions.
+// A check or a write that a cleanup in the namespace refuses with
+// ErrTaskDataCleanupChanged starts over from the resolve.
+type perfAccess struct {
+	w    *perfWriter
+	rec  *perfRecorder
+	task perfTask
+	// share is the share of the writes that resolve and check their fence
+	// first, spread evenly over the lifecycle. The others write under the
+	// fence their scope resolved last.
+	share  float64
+	writes int
+	fences map[string]storagev1.TaskDataFence
+}
+
+// write runs one provider write of method, timed under label, under the Task
+// data fence of the namespace, or of the Task when taskName names it.
+func (a *perfAccess) write(
+	ctx context.Context, label, method, taskName string, fn func(ctx context.Context) error,
+) error {
+	fence, resolved := a.fences[taskName]
+	a.writes++
+	fresh := !resolved || math.Floor(float64(a.writes)*a.share) > math.Floor(float64(a.writes-1)*a.share)
+	horizon := time.Now().Add(perfRetryHorizon)
+	for refused := 0; ; refused++ {
+		var err error
+		if fresh {
+			if fence, err = a.resolve(ctx, taskName); err == nil {
+				a.fences[taskName] = fence
+			}
+		}
+		if err == nil {
+			err = a.w.call(ctx, a.rec, label, method, func(ctx context.Context) error {
+				return fn(storagev1.WithTaskDataFence(ctx, fence))
+			})
+		}
+		if err == nil || !errors.Is(err, storagev1.ErrTaskDataCleanupChanged) {
+			return err
+		}
+		// The API server tries three times before it tells the worker to send
+		// the request again, which the worker does after a wait.
+		fresh = true
+		if refused%3 == 2 {
+			wait := perfBackoff(refused / 3)
+			if ctx.Err() != nil || !time.Now().Add(wait).Before(horizon) {
+				a.rec.fail(label, err)
+				return err
+			}
+			time.Sleep(wait)
+		}
+	}
+}
+
+// resolve returns the current fence of the namespace, or of the Task when
+// taskName names it, checked with the Task's Job in it.
+func (a *perfAccess) resolve(ctx context.Context, taskName string) (storagev1.TaskDataFence, error) {
+	store, namespace := a.w.store, a.task.namespace
+	var fence storagev1.TaskDataFence
+	var registered bool
+	if err := perfReadCallOf(ctx, a.rec, "ResolveTaskDataFence", func(ctx context.Context) (err error) {
+		fence, registered, err = store.ResolveTaskDataFence(ctx, namespace, taskName)
+		return err
+	}); err != nil {
+		return fence, err
+	}
+	if taskName != "" && !registered {
+		if err := a.w.call(ctx, a.rec, "RegisterTaskDataFence", "RegisterTaskDataFence", func(ctx context.Context) (err error) {
+			fence, _, err = store.RegisterTaskDataFence(ctx, namespace, taskName)
+			return err
+		}); err != nil {
+			return fence, err
+		}
+	}
+	fence.Jobs = []storagev1.TaskJobIdentity{a.task.job()}
+	return fence, perfReadCallOf(ctx, a.rec, "CheckTaskDataFence", func(ctx context.Context) error {
+		return store.CheckTaskDataFence(ctx, fence)
+	})
+}
+
 // runTask writes one Task lifecycle through the provider, as the Task
-// controller and the Task's worker write it between them: the Task data
-// registration, usage registration, the Session and its lock, then the
-// worker's events, usage and transcript under the Task data fence, the
-// result, and the release of the lock. It stops at the first failed write.
-func (w *perfWriter) runTask(ctx context.Context, rec *perfRecorder, task perfTask, mix perfMix) error {
-	store := w.store
+// controller and the Task's worker write it between them: usage
+// registration, the Session and its lock, then the worker's events and
+// result under Task data fences, usage and transcript, and the release of
+// the lock. It stops at the first failed write.
+//
+// The worker's writes go through perfAccess: an execution event under the
+// fence of the Task's namespace, as Orka's API server appends a worker's
+// events, and the result under the Task's own fence, whose first use
+// registers it.
+func (w *perfWriter) runTask(ctx context.Context, rec *perfRecorder, task perfTask, lc perfLifecycle) error {
+	store, mix := w.store, lc.mix
 	call := func(method string, fn func(ctx context.Context) error) error {
 		return w.call(ctx, rec, method, method, fn)
 	}
@@ -801,20 +1123,12 @@ func (w *perfWriter) runTask(ctx context.Context, rec *perfRecorder, task perfTa
 			})
 		})
 	}
-
-	var fence storagev1.TaskDataFence
-	if err := call("RegisterTaskDataFence", func(ctx context.Context) (err error) {
-		fence, _, err = store.RegisterTaskDataFence(ctx, task.namespace, task.name)
-		return err
-	}); err != nil {
-		return err
-	}
-	fenced := func(ctx context.Context) context.Context { return storagev1.WithTaskDataFence(ctx, fence) }
+	access := &perfAccess{w: w, rec: rec, task: task, share: lc.fenceReads, fences: map[string]storagev1.TaskDataFence{}}
 	appendEvent := func(label, typ string, step int, usage *storagev1.ExecutionEventUsage) error {
-		return w.call(ctx, rec, label, "AppendExecutionEvent", func(ctx context.Context) error {
+		return access.write(ctx, label, "AppendExecutionEvent", "", func(ctx context.Context) error {
 			event := perfEvent(task, typ, step)
 			event.Usage = usage
-			_, err := store.AppendExecutionEvent(fenced(ctx), event)
+			_, err := store.AppendExecutionEvent(ctx, event)
 			return err
 		})
 	}
@@ -893,17 +1207,18 @@ func (w *perfWriter) runTask(ctx context.Context, rec *perfRecorder, task perfTa
 			}
 		}
 		if cycle%7 == 3 {
-			if err := call("AppendExecutionEventsIfAbsent", func(ctx context.Context) error {
-				started := perfEvent(task, storagev1.ExecutionEventTypeToolCallStarted, step)
-				completed := perfEvent(task, storagev1.ExecutionEventTypeToolCallCompleted, step+1)
-				started.ToolName, started.ToolCallID = "shell", fmt.Sprintf("call-%d", cycle)
-				completed.ToolName, completed.ToolCallID = started.ToolName, started.ToolCallID
-				_, err := store.AppendExecutionEventsIfAbsent(fenced(ctx), []storagev1.ExecutionEventAppend{
-					{Event: started, DedupeKey: fmt.Sprintf("tool-%d-started", cycle)},
-					{Event: completed, DedupeKey: fmt.Sprintf("tool-%d-completed", cycle)},
-				})
-				return err
-			}); err != nil {
+			if err := access.write(ctx, "AppendExecutionEventsIfAbsent", "AppendExecutionEventsIfAbsent", "",
+				func(ctx context.Context) error {
+					started := perfEvent(task, storagev1.ExecutionEventTypeToolCallStarted, step)
+					completed := perfEvent(task, storagev1.ExecutionEventTypeToolCallCompleted, step+1)
+					started.ToolName, started.ToolCallID = "shell", fmt.Sprintf("call-%d", cycle)
+					completed.ToolName, completed.ToolCallID = started.ToolName, started.ToolCallID
+					_, err := store.AppendExecutionEventsIfAbsent(ctx, []storagev1.ExecutionEventAppend{
+						{Event: started, DedupeKey: fmt.Sprintf("tool-%d-started", cycle)},
+						{Event: completed, DedupeKey: fmt.Sprintf("tool-%d-completed", cycle)},
+					})
+					return err
+				}); err != nil {
 				return err
 			}
 		}
@@ -919,9 +1234,9 @@ func (w *perfWriter) runTask(ctx context.Context, rec *perfRecorder, task perfTa
 	}
 
 	done := task.at.Add(time.Duration(2*mix.cycles+4) * time.Second)
-	if err := call("SaveResult", func(ctx context.Context) error {
+	if err := access.write(ctx, "SaveResult", "SaveResult", task.name, func(ctx context.Context) error {
 		result, _ := json.Marshal(map[string]any{"task": task.name, "phase": "Succeeded", "output": perfText(task.index*53, 280)})
-		return store.SaveResult(fenced(ctx), task.namespace, task.name, result)
+		return store.SaveResult(ctx, task.namespace, task.name, result)
 	}); err != nil {
 		return err
 	}
@@ -963,33 +1278,113 @@ func (w *perfWriter) runTask(ctx context.Context, rec *perfRecorder, task perfTa
 	return usageTask("Succeeded", done)
 }
 
+// cleanupTask ends and deletes a Task as the Task controller does: it
+// revokes the Task's Job when the Task ends, and when the Task is deleted it
+// deletes the Task's result, artifacts, plan, messages and execution events
+// and then its Job revocations, which removes the Task data registration.
+// Every step is a write transaction of its own, and all but the revocation
+// advance the cleanup generation of the Task's namespace.
+func (w *perfWriter) cleanupTask(ctx context.Context, rec *perfRecorder, task perfTask) error {
+	store := w.store
+	steps := []struct {
+		method string
+		run    func(ctx context.Context) error
+	}{
+		{"RevokeTaskJob", func(ctx context.Context) error { return store.RevokeTaskJob(ctx, task.job()) }},
+		{"DeleteResult", func(ctx context.Context) error { return store.DeleteResult(ctx, task.namespace, task.name) }},
+		{"DeleteArtifacts", func(ctx context.Context) error {
+			return store.DeleteArtifacts(ctx, storagev1.ArtifactOwner{Namespace: task.namespace, TaskName: task.name, TaskUID: task.uid})
+		}},
+		{"DeletePlan", func(ctx context.Context) error { return store.DeletePlan(ctx, task.namespace, task.name) }},
+		{"DeleteTaskMessages", func(ctx context.Context) error {
+			return store.DeleteTaskMessages(ctx, task.namespace, task.name)
+		}},
+		{"DeleteParentMessages", func(ctx context.Context) error {
+			return store.DeleteParentMessages(ctx, task.namespace, task.name)
+		}},
+		{"DeleteExecutionEvents", func(ctx context.Context) error {
+			return store.DeleteExecutionEvents(ctx, task.namespace, storagev1.ExecutionEventStreamTypeTask, task.name)
+		}},
+		{"DeleteTaskJobRevocations", func(ctx context.Context) error {
+			return store.DeleteTaskJobRevocations(ctx, task.namespace, task.name, task.uid)
+		}},
+	}
+	if len(steps) != perfCleanupWrites {
+		panic("perfCleanupWrites does not count the cleanup's writes")
+	}
+	for _, step := range steps {
+		if err := w.call(ctx, rec, step.method, step.method, step.run); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// lifecycle runs task and then, when the lifecycle has one, its cleanup. It
+// returns how long each took.
+func (w *perfWriter) lifecycle(
+	ctx context.Context, rec *perfRecorder, task perfTask, lc perfLifecycle,
+) (run, cleanup time.Duration, err error) {
+	start := time.Now()
+	if err := w.runTask(ctx, rec, task, lc); err != nil {
+		return 0, 0, err
+	}
+	run = time.Since(start)
+	if !lc.cleanup {
+		return run, 0, nil
+	}
+	if err := w.cleanupTask(ctx, rec, task); err != nil {
+		return run, 0, err
+	}
+	return run, time.Since(start) - run, nil
+}
+
 // call runs one provider write of method, timed under label, with its own
-// envelope. A write the provider gives up on as unavailable, which is what
-// it reports when a transaction keeps conflicting, is sent again with the
-// same envelope until the retry horizon, as Orka's storage client does.
+// envelope: sent again, it is the same write.
 func (w *perfWriter) call(
 	ctx context.Context, rec *perfRecorder, label, method string, fn func(ctx context.Context) error,
 ) error {
-	return rec.time(label, func() error {
+	return rec.time(perfWriteCall, label, func() error {
 		envelope := w.envelope(method)
-		labelled := context.WithValue(ctx, perfLabelKey{}, label)
-		horizon := time.Now().Add(perfRetryHorizon)
-		for retry := 0; ; retry++ {
-			callCtx, cancel := context.WithTimeout(labelled, perfCallTimeout)
-			err := fn(storagev1.WithWriteEnvelope(callCtx, envelope))
-			cancel()
-			if err == nil || !errors.Is(err, storagev1.ErrUnavailable) {
-				return err
-			}
-			wait := min(perfRetryInitial<<min(retry, 10), perfRetryMaximum)
-			wait -= time.Duration(mrand.Int64N(int64(wait)/5 + 1))
-			if ctx.Err() != nil || !time.Now().Add(wait).Before(horizon) {
-				return err
-			}
-			rec.resent[label]++
-			time.Sleep(wait)
-		}
+		return perfSend(ctx, rec, label, func(ctx context.Context) error {
+			return fn(storagev1.WithWriteEnvelope(ctx, envelope))
+		})
 	})
+}
+
+// perfReadCallOf runs one provider read, timed under the method's name.
+func perfReadCallOf(ctx context.Context, rec *perfRecorder, method string, fn func(ctx context.Context) error) error {
+	return rec.time(perfReadCall, method, func() error { return perfSend(ctx, rec, method, fn) })
+}
+
+// perfSend makes one provider call until the provider answers it. A call the
+// provider gives up on as unavailable, which is what it reports when a
+// transaction keeps conflicting, is sent again until the retry horizon, as
+// Orka's storage client does.
+func perfSend(ctx context.Context, rec *perfRecorder, label string, fn func(ctx context.Context) error) error {
+	labelled := context.WithValue(ctx, perfLabelKey{}, label)
+	horizon := time.Now().Add(perfRetryHorizon)
+	for retry := 0; ; retry++ {
+		callCtx, cancel := context.WithTimeout(labelled, perfCallTimeout)
+		err := fn(callCtx)
+		cancel()
+		if err == nil || !errors.Is(err, storagev1.ErrUnavailable) {
+			return err
+		}
+		wait := perfBackoff(retry)
+		if ctx.Err() != nil || !time.Now().Add(wait).Before(horizon) {
+			return err
+		}
+		rec.resent[label]++
+		time.Sleep(wait)
+	}
+}
+
+// perfBackoff is the wait before a call is sent again for the retry-th
+// time: 50ms, doubling to 2s, less up to a fifth.
+func perfBackoff(retry int) time.Duration {
+	wait := min(perfRetryInitial<<min(retry, 10), perfRetryMaximum)
+	return wait - time.Duration(mrand.Int64N(int64(wait)/5+1))
 }
 
 // perfRange is one queue of the indexes below n.
@@ -1055,7 +1450,7 @@ func perfParallel(workers, perQueue int, queues [][]int, fn func(rec *perfRecord
 // receipt, then analyzes the tables and marks the schema complete.
 func perfSeed(t *testing.T, d *perfDataset, cfg perfConfig) perfSeedMeta {
 	t.Helper()
-	sizes, mix := d.sizes, perfDefaultMix
+	sizes, mix := d.sizes, perfSeedLifecycle.mix
 	started := time.Now()
 	base := started.UTC().Add(-perfSeedWindow).Truncate(time.Second)
 	// Seeding uses a pool of its own, so the measured pool starts unused. Its
@@ -1081,9 +1476,11 @@ func perfSeed(t *testing.T, d *perfDataset, cfg perfConfig) perfSeedMeta {
 		}
 		all.merge(rec)
 		elapsed := time.Since(phaseStart)
-		ok, _, resent := rec.calls()
-		report = append(report, fmt.Sprintf("%s\t%d\t%d\t%.1f\t%.0f\t%d\t%d", name, records, ok, elapsed.Seconds(),
-			float64(ok)/elapsed.Seconds(), store.Retries()-retries, resent))
+		writes := rec.calls(perfWriteCall)
+		report = append(report, fmt.Sprintf("%s\t%d\t%d\t%.1f\t%.0f\t%d\t%d", name, records, writes.ok, elapsed.Seconds(),
+			float64(writes.ok)/elapsed.Seconds(), store.Retries()-retries, writes.resent))
+		perfSeedPhaseCSV.row(cfg.scale, name, records, writes.ok, elapsed.Seconds(), float64(writes.ok)/elapsed.Seconds(),
+			store.Retries()-retries, writes.resent)
 	}
 	write := func(rec *perfRecorder, method string, fn func(ctx context.Context) error) error {
 		return w.call(ctx, rec, method, method, fn)
@@ -1110,11 +1507,12 @@ func perfSeed(t *testing.T, d *perfDataset, cfg perfConfig) perfSeedMeta {
 	}
 	phase("task lifecycles", sizes.Tasks, func() (*perfRecorder, int, error) {
 		return perfParallel(cfg.seedWorkers, cfg.seedPerNS, queues, func(rec *perfRecorder, i int) error {
-			return w.runTask(ctx, rec, perfSeedTask(sizes, base, i), mix)
+			return w.runTask(ctx, rec, perfSeedTask(sizes, base, i), perfSeedLifecycle)
 		})
 	})
 	perfSeedSecurity(sizes, base, cfg.seedWorkers, store, write, phase)
 	perfSeedMonitors(sizes, base, cfg.seedWorkers, store, write, phase)
+	perfSeedGateway(sizes, base, store, write, phase)
 
 	analyzeStart := time.Now()
 	perfAnalyze(t, d)
@@ -1137,8 +1535,8 @@ func perfSeed(t *testing.T, d *perfDataset, cfg perfConfig) perfSeedMeta {
 	t.Logf("seeded schema %s at scale %g in %s: %d workers, %d a namespace, commits flushed %t (each Task lifecycle: %s)\n%s\n"+
 		"seed write latency:\n%s\nserialization failures and deadlocks while seeding:\n%s",
 		d.schema, cfg.scale, meta.SeedTime, cfg.seedWorkers, cfg.seedPerNS, cfg.seedSync, meta.Lifecycle,
-		perfTable("phase\trecords\twrites\tseconds\twrites/s\tprovider retries\tsent again", report), perfLatencyTable(all),
-		capture.failureTables(8))
+		perfTable("phase\trecords\twrites\tseconds\twrites/s\tprovider retries\tsent again", report),
+		perfLatencyTable(all, "seed", cfg.scale), capture.failureTables(8))
 	return meta
 }
 
@@ -1160,9 +1558,53 @@ func perfRepo(sizes perfSizes, i int) string {
 // perfScanRunID is the ID of the k-th scan run seeded for a RepositoryScan.
 func perfScanRunID(repo string, k int) string { return fmt.Sprintf("run-%s-%05d", repo, k) }
 
+const (
+	// The seeded finding 0 has many duplicates: every finding numbered
+	// perfHubFirst more than a multiple of perfHubEvery, each of the first
+	// RepositoryScan as it is.
+	perfHubFirst = 50
+	perfHubEvery = 250
+	// One finding in perfSparseRunEvery is of the first RepositoryScan's
+	// first scan run, which has no other: fewer than a page of them.
+	perfSparseRunEvery = 2500
+)
+
+func perfFindingID(i int) string { return fmt.Sprintf("finding-%07d", i) }
+
+// perfFindingPath is the file of the i-th seeded finding.
+func perfFindingPath(i int) string { return fmt.Sprintf("internal/pkg%d/file%d.go", i%200, i%17) }
+
+// perfFindingRun is the scan run of the i-th seeded finding.
+func perfFindingRun(sizes perfSizes, runsOf map[string]int, i int) string {
+	repo := perfRepo(sizes, i)
+	runs := runsOf[repo]
+	switch {
+	case repo != perfMainRepo || runs < 2:
+		return perfScanRunID(repo, i%runs)
+	case i%perfSparseRunEvery == 0:
+		return perfScanRunID(repo, 0)
+	default:
+		return perfScanRunID(repo, 1+i%(runs-1))
+	}
+}
+
+// perfProposalFinding is the finding of the k-th seeded patch proposal. One
+// proposal in ten is for finding 0 or, three times in four, one of its
+// duplicates, so the proposals of that finding are those of many findings.
+func perfProposalFinding(sizes perfSizes, k int) int {
+	if k%10 != 0 {
+		return (k * 37) % sizes.Findings
+	}
+	duplicates := (sizes.Findings-perfHubFirst-1)/perfHubEvery + 1
+	if k/10%4 == 0 || sizes.Findings <= perfHubFirst {
+		return 0
+	}
+	return perfHubFirst + perfHubEvery*(k/10%duplicates)
+}
+
 // perfSeedSecurity seeds scan runs in a terminal phase, since a
-// RepositoryScan has one active run at most, then review slices, findings
-// and dropped findings, all in the first namespace.
+// RepositoryScan has one active run at most, then review slices, findings,
+// dropped findings and patch proposals, all in the first namespace.
 func perfSeedSecurity(
 	sizes perfSizes, base time.Time, workers int, store *pgstore.Store, write perfSeedWrite, phase perfSeedPhase,
 ) {
@@ -1229,14 +1671,28 @@ func perfSeedSecurity(
 			})
 		})
 	})
+	phase("patch proposals", sizes.Proposals, func() (*perfRecorder, int, error) {
+		return perfParallel(workers, workers, perfRange(sizes.Proposals), func(rec *perfRecorder, k int) error {
+			finding := perfProposalFinding(sizes, k)
+			return write(rec, "CreatePatchProposal", func(ctx context.Context) error {
+				return store.CreatePatchProposal(ctx, &storagev1.PatchProposal{
+					ID: fmt.Sprintf("proposal-%06d", k), Namespace: namespace, RepositoryScan: perfRepo(sizes, finding),
+					FindingID: perfFindingID(finding), TaskName: fmt.Sprintf("patch-task-%06d", k),
+					Branch: fmt.Sprintf("orka/fix-%06d", k), DiffArtifact: "patch.diff", SummaryArtifact: "summary.md",
+					Status: []string{"proposed", "validated", "pr_open", "rejected"}[k%4], Reason: perfText(k, 12),
+					CreatedAt: spread(k, sizes.Proposals),
+				})
+			})
+		})
+	})
 }
 
 // perfFinding is the i-th seeded finding.
 func perfFinding(sizes perfSizes, namespace string, runsOf map[string]int, i int) storagev1.Finding {
 	repo := perfRepo(sizes, i)
 	finding := storagev1.Finding{
-		ID: fmt.Sprintf("finding-%07d", i), Namespace: namespace, RepositoryScan: repo,
-		ScanRunID: perfScanRunID(repo, i%runsOf[repo]), ScanTaskName: fmt.Sprintf("scan-task-%05d", i%sizes.ScanRuns),
+		ID: perfFindingID(i), Namespace: namespace, RepositoryScan: repo,
+		ScanRunID: perfFindingRun(sizes, runsOf, i), ScanTaskName: fmt.Sprintf("scan-task-%05d", i%sizes.ScanRuns),
 		SliceID: fmt.Sprintf("slice-%04d", i%sizes.Slices), Fingerprint: fmt.Sprintf("fp-%07d", i),
 		TargetKey: fmt.Sprintf("target-%07d", i), Title: "finding " + perfText(i, 8),
 		Category:         []string{"injection", "authz", "secrets", "crypto", "ssrf", "deserialization"}[i%6],
@@ -1245,10 +1701,10 @@ func perfFinding(sizes perfSizes, namespace string, runsOf map[string]int, i int
 		Confidence:       []string{"high", "medium", "low"}[i%3],
 		ValidationStatus: []string{"validated", "unvalidated", "unvalidated", "pending", "failed", "skipped"}[i%6],
 		State:            []string{"open", "open", "open", "open", "patch_pending", "pr_open", "fixed", "open", "open", "resolved"}[i%10],
-		FilePath:         fmt.Sprintf("internal/pkg%d/file%d.go", i%200, i%17), Line: 1 + i%900,
+		FilePath:         perfFindingPath(i), Line: 1 + i%900,
 		CommitSHA: fmt.Sprintf("%040x", i%5000), RootCause: perfText(i*7, 60), Reproduction: perfText(i*11, 60),
 		Remediation: perfText(i*13, 50), SuggestedAction: "patch", MinimumFixScope: "function",
-		Evidence: []storagev1.FindingEvidenceRef{{Kind: "code", Path: fmt.Sprintf("internal/pkg%d/file%d.go", i%200, i%17),
+		Evidence: []storagev1.FindingEvidenceRef{{Kind: "code", Path: perfFindingPath(i),
 			StartLine: 1 + i%900, EndLine: 5 + i%900, Quote: perfText(i, 12)}},
 		ValidationJSON: `{"checked":true}`,
 	}
@@ -1256,11 +1712,14 @@ func perfFinding(sizes perfSizes, namespace string, runsOf map[string]int, i int
 		finding.State = "dismissed"
 		finding.DecisionAt = time.Now().UTC().Add(-time.Hour)
 	}
-	if i%29 == 11 && i >= sizes.Repos {
+	switch {
+	case i%perfHubEvery == perfHubFirst:
+		finding.DuplicateOf = perfFindingID(0)
+	case i%29 == 11 && i >= sizes.Repos:
 		// A duplicate names an earlier finding of its RepositoryScan.
 		for j := i - 1; j >= 0; j-- {
-			if perfRepo(sizes, j) == repo && j%29 != 11 {
-				finding.DuplicateOf = fmt.Sprintf("finding-%07d", j)
+			if perfRepo(sizes, j) == repo && j%29 != 11 && j%perfHubEvery != perfHubFirst {
+				finding.DuplicateOf = perfFindingID(j)
 				break
 			}
 		}
@@ -1268,9 +1727,14 @@ func perfFinding(sizes perfSizes, namespace string, runsOf map[string]int, i int
 	return finding
 }
 
+// perfMonitorKind is the kind of the i-th seeded monitor record's item.
+func perfMonitorKind(i int) string { return []string{"pull_request", "pull_request", "issue"}[i%3] }
+
 // perfSeedMonitors seeds ten repository monitors of the first namespace and
 // their runs, in terminal phases since a monitor has one running run at
-// most, items, work actions, action and review records and events.
+// most, items, work actions, action and review records and events. A few
+// work actions are blocked, and each run and each item has a few events:
+// fewer than a page of each.
 func perfSeedMonitors(
 	sizes perfSizes, base time.Time, workers int, store *pgstore.Store, write perfSeedWrite, phase perfSeedPhase,
 ) {
@@ -1278,7 +1742,7 @@ func perfSeedMonitors(
 	monitor := func(i int) string { return fmt.Sprintf("monitor-%02d", i%sizes.Monitors) }
 	spread := func(i, n int) time.Time { return base.Add(time.Duration(i) * perfSeedWindow / time.Duration(n)) }
 	runID := func(i int) string { return fmt.Sprintf("mrun-%06d", i%sizes.MonitorRuns) }
-	kind := func(i int) string { return []string{"pull_request", "pull_request", "issue"}[i%3] }
+	kind := perfMonitorKind
 	seedTask := func(i int) string { return perfSeedTask(sizes, base, i%sizes.Tasks).name }
 	phase("repository monitors", sizes.Monitors, func() (*perfRecorder, int, error) {
 		return perfParallel(workers, workers, perfRange(sizes.Monitors), func(rec *perfRecorder, i int) error {
@@ -1324,12 +1788,16 @@ func perfSeedMonitors(
 			return write(rec, "CreateWorkAction", func(ctx context.Context) error {
 				status := []string{storagev1.WorkActionStatusSucceeded, storagev1.WorkActionStatusSucceeded,
 					storagev1.WorkActionStatusFailed, storagev1.WorkActionStatusQueued, storagev1.WorkActionStatusCancelled}[i%5]
+				blocked := ""
+				if i%500 == 7 {
+					status, blocked = storagev1.WorkActionStatusBlocked, "waiting for a maintainer"
+				}
 				return store.CreateWorkAction(ctx, &storagev1.WorkAction{
 					ID: fmt.Sprintf("action-%06d", i), MonitorNamespace: namespace, MonitorName: monitor(i), RunID: runID(i),
 					MonitorGeneration: 1, TargetKind: kind(i), TargetNumber: int64(1 + i%500), TargetSHA: fmt.Sprintf("%040x", i),
 					Intent: "review", DesiredAction: []string{"review", "repair", "implement"}[i%3],
 					DedupeKey: fmt.Sprintf("dedupe-%06d", i), Status: status, Phase: "done", Attempt: 1 + i%3,
-					TaskName: seedTask(i), CreatedAt: spread(i, sizes.WorkActions),
+					TaskName: seedTask(i), BlockedReason: blocked, CreatedAt: spread(i, sizes.WorkActions),
 				})
 			})
 		})
@@ -1365,10 +1833,65 @@ func perfSeedMonitors(
 			return write(rec, "CreateMonitorEvent", func(ctx context.Context) error {
 				return store.CreateMonitorEvent(ctx, &storagev1.MonitorEvent{
 					ID: fmt.Sprintf("mevent-%07d", i), MonitorNamespace: namespace, MonitorName: monitor(i), RunID: runID(i),
-					ItemKind: kind(i), ItemNumber: int64(1 + i%500), ItemSHA: fmt.Sprintf("%040x", i%1000),
+					ItemKind: kind(i), ItemNumber: int64(1 + i%sizes.MonitorItems), ItemSHA: fmt.Sprintf("%040x", i%1000),
 					EventType: []string{"selected", "skipped", "task_created", "review_published", "error"}[i%5], Actor: "orka",
 					Summary: perfText(i, 20), MetadataJSON: `{"attempt":1}`, CreatedAt: spread(i, sizes.MonitorEvents),
 				})
+			})
+		})
+	})
+}
+
+// perfGatewaySessions is how many Sessions the seeded Gateway events share.
+const perfGatewaySessions = 200
+
+func perfGatewaySession(i int) string {
+	return fmt.Sprintf("gateway-session-%03d", i%perfGatewaySessions)
+}
+
+// perfGatewayEvent is the i-th seeded Gateway event of namespace. Most are
+// in a terminal state; one in fifty waits in the queue, and one in three
+// hundred, fewer than a page of them, is dead-lettered.
+func perfGatewayEvent(sizes perfSizes, base time.Time, namespace string, i int) storagev1.GatewayEvent {
+	at := base.Add(time.Duration(i) * perfSeedWindow / time.Duration(sizes.GatewayEvents))
+	gateway := fmt.Sprintf("gateway-%02d", i%4)
+	event := storagev1.GatewayEvent{
+		ID: fmt.Sprintf("gev-%07d", i), Namespace: namespace, NamespaceUID: namespace + "-uid", GatewayUID: gateway + "-uid",
+		GatewayGeneration: 1, GatewayName: gateway, BindingName: fmt.Sprintf("room-%02d", i%20),
+		BindingUID: fmt.Sprintf("room-%02d-uid", i%20), ExternalEventID: fmt.Sprintf("external-%07d", i),
+		ProtocolVersion: "orka.gateway.v1", EventType: "text", AccountID: "account", ContextID: fmt.Sprintf("context-%02d", i%20),
+		SenderID: fmt.Sprintf("user-%d", i%40), Text: perfText(i, 20), ReplyTarget: fmt.Sprintf("context-%02d", i%20),
+		SessionName: perfGatewaySession(i), TaskName: fmt.Sprintf("gateway-task-%07d", i),
+		TranscriptOrder: int64(1 + i/perfGatewaySessions), ReceivedAt: at, NextAttemptAt: at, ExpiresAt: at.Add(24 * time.Hour),
+		CreatedAt: at, UpdatedAt: at,
+		State: []storagev1.GatewayEventState{storagev1.GatewayEventCompleted, storagev1.GatewayEventCompleted,
+			storagev1.GatewayEventCompleted, storagev1.GatewayEventRejected, storagev1.GatewayEventExpired}[i%5],
+	}
+	switch {
+	case i%50 == 49:
+		event.State = storagev1.GatewayEventQueued
+	case i%300 == 13:
+		event.State = storagev1.GatewayEventDeadLettered
+	case event.State == storagev1.GatewayEventExpired:
+		// An expired event whose reply was delivered does not hold its
+		// Session's queue.
+		event.DeliveryID = fmt.Sprintf("delivery-%07d", i)
+	}
+	return event
+}
+
+// perfSeedGateway seeds the first namespace's Gateway events. None appends
+// a message, so none creates a Session. They are admitted one at a time: an
+// admission looks for the event another is storing, so admissions made
+// together make each other's transactions run again.
+func perfSeedGateway(sizes perfSizes, base time.Time, store *pgstore.Store, write perfSeedWrite, phase perfSeedPhase) {
+	namespace := perfNamespace(0)
+	phase("gateway events", sizes.GatewayEvents, func() (*perfRecorder, int, error) {
+		return perfParallel(1, 1, perfRange(sizes.GatewayEvents), func(rec *perfRecorder, i int) error {
+			return write(rec, "AdmitGatewayEvent", func(ctx context.Context) error {
+				_, _, err := store.AdmitGatewayEvent(ctx,
+					storagev1.GatewayEventAdmission{Event: perfGatewayEvent(sizes, base, namespace, i)})
+				return err
 			})
 		})
 	})
@@ -1417,14 +1940,14 @@ func perfAnalyze(t *testing.T, d *perfDataset) {
 }
 
 // perfTableSizes renders the row estimates and sizes of the dataset's
-// largest tables.
-func perfTableSizes(t *testing.T, d *perfDataset) string {
+// largest tables, and prints each as a row of the table table.
+func perfTableSizes(t *testing.T, d *perfDataset, scale float64) string {
 	t.Helper()
-	rows, err := perfConn(t, d).Query(t.Context(), `SELECT c.relname, c.reltuples::bigint,
-			pg_size_pretty(pg_table_size(c.oid)), pg_size_pretty(pg_indexes_size(c.oid)), pg_total_relation_size(c.oid)
+	rows, err := perfConn(t, d).Query(t.Context(), `SELECT c.relname, c.reltuples::bigint, pg_table_size(c.oid),
+			pg_indexes_size(c.oid), pg_size_pretty(pg_table_size(c.oid)), pg_size_pretty(pg_indexes_size(c.oid))
 		FROM pg_class c
 		WHERE c.relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = $1) AND c.relkind = 'r' AND c.reltuples > 0
-		ORDER BY 5 DESC LIMIT 22`, d.schema)
+		ORDER BY pg_total_relation_size(c.oid) DESC LIMIT 26`, d.schema)
 	if err != nil {
 		t.Fatalf("read table sizes: %v", err)
 	}
@@ -1433,12 +1956,13 @@ func perfTableSizes(t *testing.T, d *perfDataset) string {
 	var total int64
 	for rows.Next() {
 		var name, table, indexes string
-		var tuples, bytes int64
-		if err := rows.Scan(&name, &tuples, &table, &indexes, &bytes); err != nil {
+		var tuples, tableBytes, indexBytes int64
+		if err := rows.Scan(&name, &tuples, &tableBytes, &indexBytes, &table, &indexes); err != nil {
 			t.Fatalf("read table sizes: %v", err)
 		}
-		total += bytes
+		total += tableBytes + indexBytes
 		lines = append(lines, fmt.Sprintf("%s\t%d\t%s\t%s", name, tuples, table, indexes))
+		perfTableCSV.row(scale, name, tuples, tableBytes, indexBytes)
 	}
 	if err := rows.Err(); err != nil {
 		t.Fatalf("read table sizes: %v", err)
@@ -1454,7 +1978,7 @@ func TestPerfSeed(t *testing.T) {
 	d := perfSeededDataset(t, cfg)
 	ctx := t.Context()
 	sample := perfSeedTask(d.sizes, d.meta.Base, 0)
-	mix := perfDefaultMix
+	mix := perfSeedLifecycle.mix
 
 	session, err := d.store.GetSession(ctx, sample.namespace, sample.session)
 	if err != nil {
@@ -1483,12 +2007,16 @@ func TestPerfSeed(t *testing.T) {
 	if err != nil || len(runs) == 0 {
 		t.Errorf("seeded monitor runs: %d (%v)", len(runs), err)
 	}
-	var receipts int64
-	if err := perfConn(t, d).QueryRow(ctx, `SELECT count(*) FROM operation_receipts`).Scan(&receipts); err != nil {
-		t.Fatalf("count operation receipts: %v", err)
+	proposals, err := d.store.ListPatchProposals(ctx, perfNamespace(0), perfFindingID(0))
+	if err != nil || len(proposals) == 0 {
+		t.Errorf("seeded patch proposals of the finding with duplicates: %d (%v)", len(proposals), err)
 	}
-	t.Logf("dataset %s (scale %g, reused %t): %d Tasks in %d namespaces, %d operation receipts\n%s",
-		d.schema, cfg.scale, d.reused, d.sizes.Tasks, d.sizes.Namespaces, receipts, perfTableSizes(t, d))
+	gatewayEvents, err := d.store.ListGatewayEvents(ctx, storagev1.GatewayEventFilter{Namespace: perfNamespace(0), Limit: 5})
+	if err != nil || len(gatewayEvents) == 0 {
+		t.Errorf("seeded gateway events: %d (%v)", len(gatewayEvents), err)
+	}
+	t.Logf("dataset %s (scale %g, reused %t): %d Tasks in %d namespaces\n%s",
+		d.schema, cfg.scale, d.reused, d.sizes.Tasks, d.sizes.Namespaces, perfTableSizes(t, d, cfg.scale))
 	if unimplemented := pgstore.UnimplementedMethods(); len(unimplemented) > 0 {
 		t.Logf("%d contract methods are not implemented and return ErrIncompatible; the harness calls none of them:\n  %s",
 			len(unimplemented), strings.Join(unimplemented, ", "))
@@ -1789,12 +2317,15 @@ func perfExplain(t testing.TB, d *perfDataset, title, sql string, args ...any) b
 		return false
 	}
 	fmt.Fprintf(&b, "-- plan for these arguments\n%s\n", custom)
+	genericPlan := "none"
 	if len(args) > 0 {
 		generic, err := perfExplainPlan(t, d, perfGenericPlan, sql, args...)
 		switch {
 		case err != nil:
+			genericPlan = "not explained"
 			fmt.Fprintf(&b, "-- generic plan not explained: %v\n", err)
 		case perfPlanShape(generic) == perfPlanShape(custom):
+			genericPlan = "same shape"
 			fmt.Fprintf(&b, "-- generic plan: same shape (%s)\n", perfPlanTime(generic))
 		default:
 			keeps := "the plan for its arguments"
@@ -1803,10 +2334,14 @@ func perfExplain(t testing.TB, d *perfDataset, title, sql string, args ...any) b
 			} else if perfPlanShape(settled) == perfPlanShape(generic) {
 				keeps = "THE GENERIC PLAN"
 			}
+			genericPlan = "differs; kept: " + keeps
 			fmt.Fprintf(&b, "-- generic plan DIFFERS; from its sixth execution a cached statement keeps: %s\n%s\n", keeps, generic)
 		}
 	}
 	t.Log(b.String())
+	statement := strings.Join(strings.Fields(sql), " ")
+	perfExplainCSV.row(title, statement[:min(len(statement), 96)],
+		strings.TrimSuffix(strings.TrimPrefix(perfPlanTime(custom), "Execution Time: "), " ms"), genericPlan)
 	return true
 }
 
@@ -1873,47 +2408,120 @@ type perfRead struct {
 	run  func(ctx context.Context) (int, error)
 }
 
+// perfReadDetail is what the dashboard's table says of a read beside its
+// timings.
+type perfReadDetail struct {
+	// calls is how many provider calls one run makes, when more than one: the
+	// pages of a walk.
+	calls int
+	// note says what the read reaches when its name does not.
+	note string
+}
+
+// perfReadDetails holds the detail of each dashboard read that has one, by
+// the read's name.
+type perfReadDetails map[string]perfReadDetail
+
 func perfLen[T any](items []T, err error) (int, error) { return len(items), err }
 
 func perfLenPage[T, X any](items []T, _ X, err error) (int, error) { return len(items), err }
 
-// perfDeepPageNumber is how deep the deep page of each list is.
-const perfDeepPageNumber = 50
+// perfPager reads one page of a list: the page at cursor, whose zero value
+// is the first page's. It returns how many records the page holds and the
+// cursor of the page after it, with more false when there is none. A cursor
+// is whatever the list returned: the harness never makes one, so it reads
+// the same pages however the provider encodes them.
+type perfPager[C any] func(ctx context.Context, cursor C) (n int, next C, more bool, err error)
 
-// perfDeepPage returns the deep page of a list of total records, limit a
-// page, or the last page of a shorter list, and that page's offset.
-func perfDeepPage(total, limit int) (page, offset int) {
-	page = max(1, min(perfDeepPageNumber, (total+limit-1)/limit))
-	return page, (page - 1) * limit
-}
-
-// perfCount counts the rows of a dataset query.
-func perfCount(t *testing.T, conn *pgx.Conn, sql string, args ...any) int {
-	t.Helper()
-	var n int
-	if err := conn.QueryRow(t.Context(), `SELECT count(*) FROM `+sql, args...).Scan(&n); err != nil {
-		t.Fatalf("count %s: %v", sql, err)
+// perfCursorPager is the pager of a list that returns its next page's cursor
+// as a string, empty after the last page.
+func perfCursorPager[T any](list func(ctx context.Context, cursor string) ([]T, string, error)) perfPager[string] {
+	return func(ctx context.Context, cursor string) (int, string, bool, error) {
+		items, next, err := list(ctx, cursor)
+		return len(items), next, next != "", err
 	}
-	return n
 }
 
-// perfDashboardReads are the reads a dashboard makes of the seeded dataset:
-// lists at their first page and about fifty pages deep, a Task's event
-// stream, a Session's transcript, usage reports, transcript searches and the
-// security and repository monitor lists.
-func perfDashboardReads(t *testing.T, d *perfDataset) []perfRead {
+// perfFirstPage is the read of a list's first page.
+func perfFirstPage[C any](name string, page perfPager[C]) perfRead {
+	return perfRead{name: name, run: func(ctx context.Context) (int, error) {
+		var first C
+		n, _, _, err := page(ctx, first)
+		return n, err
+	}}
+}
+
+// perfDeepReads returns two reads of a paged list that holds limit records a
+// page: its deep page alone, which is the page that ORKA_PERF_DEEP_ROWS
+// records come before, or the list's last when it is shorter, and the walk
+// from the first page to the deep one, following each page's cursor as a
+// client does. The deep page's cursor comes from walking there once,
+// untimed. It notes in details where the deep page is.
+func perfDeepReads[C any](
+	t *testing.T, cfg perfConfig, details perfReadDetails, name string, limit int, page perfPager[C],
+) []perfRead {
 	t.Helper()
-	store, sizes := d.store, d.sizes
-	ns := perfNamespace(0)
-	conn := perfConn(t, d)
-	// A Task in the middle of the first namespace's history.
-	var task perfTask
+	target := max(1, (cfg.deepRows+limit-1)/limit)
+	var cursor, deep C
+	pages, before, skipped := 1, 0, 0
+	for number := 1; ; number++ {
+		var (
+			n    int
+			next C
+			more bool
+		)
+		if err := perfSend(t.Context(), perfNewRecorder(), name, func(ctx context.Context) (err error) {
+			n, next, more, err = page(ctx, cursor)
+			return err
+		}); err != nil {
+			t.Fatalf("walk the pages of %s: %v", name, err)
+		}
+		if n > 0 {
+			deep, pages, before = cursor, number, skipped
+		}
+		if n == 0 || !more || number == target {
+			break
+		}
+		cursor, skipped = next, skipped+n
+	}
+	note := fmt.Sprintf("page %d of %d records, after %d", pages, limit, before)
+	deepPage, walk := name+" deep page", name+" walk to the deep page"
+	details[deepPage] = perfReadDetail{note: note}
+	details[walk] = perfReadDetail{calls: pages, note: note}
+	return []perfRead{
+		{name: deepPage, run: func(ctx context.Context) (int, error) {
+			n, _, _, err := page(ctx, deep)
+			return n, err
+		}},
+		{name: walk, run: func(ctx context.Context) (int, error) {
+			var cursor C
+			total := 0
+			for range pages {
+				n, next, more, err := page(ctx, cursor)
+				if err != nil {
+					return total, err
+				}
+				total += n
+				if !more {
+					break
+				}
+				cursor = next
+			}
+			return total, nil
+		}},
+	}
+}
+
+// perfSample is the seeded Task whose records the dashboard reads open, in
+// the middle of the first namespace's history, and the first Tasks' streams
+// and Sessions of that namespace, for the reads that take many.
+func perfSample(d *perfDataset) (task perfTask, streams, sessions []string) {
+	sizes, ns := d.sizes, perfNamespace(0)
 	for i := sizes.Tasks / 2; ; i++ {
 		if task = perfSeedTask(sizes, d.meta.Base, i%sizes.Tasks); task.namespace == ns && !task.turn {
 			break
 		}
 	}
-	var streams, sessions []string
 	for i := 0; len(streams) < 50 && i < sizes.Tasks; i++ {
 		if other := perfSeedTask(sizes, d.meta.Base, i); other.namespace == ns {
 			streams = append(streams, other.name)
@@ -1922,239 +2530,438 @@ func perfDashboardReads(t *testing.T, d *perfDataset) []perfRead {
 			}
 		}
 	}
+	return task, streams, sessions
+}
 
-	const sessionLimit = 20
-	sessionPage, _ := perfDeepPage(perfCount(t, conn, `sessions WHERE namespace = $1`, ns), sessionLimit)
-	// Sessions page by key, so the deep page's cursor comes from walking to
-	// it, outside the timed read.
-	var sessionCursor *storagev1.SessionPageCursor
-	for range sessionPage - 1 {
-		page, more, err := store.ListSessionsPage(t.Context(), ns, sessionCursor, sessionLimit, "")
-		if err != nil {
-			t.Fatalf("walk the session pages: %v", err)
+// perfDashboardReads are the reads a dashboard makes of the seeded dataset
+// through store: lists at their first page, at a page thousands of records
+// deep and walked there page by page, lists filtered to a few records of a
+// large namespace, a Task's event stream, a Session's transcript, usage
+// reports, transcript searches and the security, repository monitor and
+// Gateway lists. With ORKA_PERF_READS they are the reads it names. The
+// details are those of the reads that have one.
+func perfDashboardReads(t *testing.T, cfg perfConfig, d *perfDataset, store *pgstore.Store) ([]perfRead, perfReadDetails) {
+	t.Helper()
+	details := perfReadDetails{}
+	reads := perfSessionReads(t, cfg, d, store, details)
+	reads = append(reads, perfTaskReads(d, store, details)...)
+	reads = append(reads, perfSecurityReads(t, cfg, d, store, details)...)
+	reads = append(reads, perfMonitorReads(t, cfg, d, store, details)...)
+	reads = append(reads, perfGatewayReads(t, cfg, store, details)...)
+	reads = append(reads,
+		perfRead{name: "Describe", run: func(ctx context.Context) (int, error) {
+			_, err := store.Describe(ctx)
+			return 1, err
+		}},
+		perfRead{name: "HealthCheck", run: func(ctx context.Context) (int, error) { return 1, store.HealthCheck(ctx) }},
+	)
+	seen := map[string]bool{}
+	for _, read := range reads {
+		if seen[read.name] {
+			t.Fatalf("two dashboard reads are named %q", read.name)
 		}
-		if !more || len(page) == 0 {
-			break
+		seen[read.name] = true
+	}
+	if len(cfg.reads) == 0 {
+		return reads, details
+	}
+	reads = slices.DeleteFunc(reads, func(read perfRead) bool { return !perfNamed(read.name, cfg.reads) })
+	if len(reads) == 0 {
+		t.Fatalf("ORKA_PERF_READS names no dashboard read")
+	}
+	return reads, details
+}
+
+// perfNamed reports whether name contains one of parts, which are lower
+// case.
+func perfNamed(name string, parts []string) bool {
+	lower := strings.ToLower(name)
+	return slices.ContainsFunc(parts, func(part string) bool { return strings.Contains(lower, part) })
+}
+
+// perfSessionReads are the reads of the first namespace's Sessions and
+// transcripts.
+func perfSessionReads(
+	t *testing.T, cfg perfConfig, d *perfDataset, store *pgstore.Store, details perfReadDetails,
+) []perfRead {
+	t.Helper()
+	ns := perfNamespace(0)
+	task, _, _ := perfSample(d)
+	const sessionLimit = 20
+	// Sessions page by the key of a page's last record.
+	sessionPages := func(ctx context.Context, cursor *storagev1.SessionPageCursor) (int, *storagev1.SessionPageCursor, bool, error) {
+		page, more, err := store.ListSessionsPage(ctx, ns, cursor, sessionLimit, "")
+		if err != nil || len(page) == 0 {
+			return 0, nil, false, err
 		}
 		last := page[len(page)-1]
-		sessionCursor = &storagev1.SessionPageCursor{CreatedAt: last.CreatedAt, Name: last.Name}
+		return len(page), &storagev1.SessionPageCursor{CreatedAt: last.CreatedAt, Name: last.Name}, more, nil
 	}
-
-	offsetCursor := func(offset int) string {
-		if offset == 0 {
-			return ""
-		}
-		return strconv.Itoa(offset)
-	}
-	const findingLimit = 50
-	findingPage, findingOffset := perfDeepPage(perfCount(t, conn,
-		`security_findings WHERE namespace = $1 AND repository_scan = $2 AND duplicate_of = ''`, ns, perfMainRepo), findingLimit)
-	recommendedPage, recommendedOffset := perfDeepPage(perfCount(t, conn, `security_findings WHERE namespace = $1
-		AND repository_scan = $2 AND duplicate_of = '' AND validation_status <> 'failed'
-		AND state NOT IN ('dismissed','suppressed','false_positive','fixed','resolved')`, ns, perfMainRepo), findingLimit)
-	const runLimit = 20
-	runPage, runOffset := perfDeepPage(perfCount(t, conn,
-		`security_scan_runs WHERE namespace = $1 AND repository_scan = $2`, ns, perfMainRepo), runLimit)
-	const monitorLimit = 20
-	deepMonitor := func(table string) (int, string) {
-		page, offset := perfDeepPage(perfCount(t, conn, table+` WHERE monitor_namespace = $1`, ns), monitorLimit)
-		return page, offsetCursor(offset)
-	}
-	monitorRunPage, monitorRunCursor := deepMonitor("monitor_runs")
-	monitorItemPage, monitorItemCursor := deepMonitor("monitor_items")
-	workActionPage, workActionCursor := deepMonitor("work_actions")
-	monitorEventPage, monitorEventCursor := deepMonitor("monitor_events")
-	// The seeded history ends when the dataset was seeded, however long ago.
-	seededUntil := d.meta.Base.Add(perfSeedWindow)
-
-	search := func(filter storagev1.TranscriptSearchFilter) func(ctx context.Context) (int, error) {
+	search := func(name string, filter storagev1.TranscriptSearchFilter) perfRead {
 		filter.Namespace = ns
-		return func(ctx context.Context) (int, error) { return perfLen(store.SearchTranscript(ctx, filter)) }
+		return perfRead{name: name, run: func(ctx context.Context) (int, error) { return perfLen(store.SearchTranscript(ctx, filter)) }}
 	}
-	usage := func(filter storagev1.UsageFilter) func(ctx context.Context) (int, error) {
-		filter.Namespaces = []string{ns}
-		return func(ctx context.Context) (int, error) {
-			data, err := store.LoadUsage(ctx, filter)
-			return len(data.Tasks) + len(data.Observations) + len(data.Works), err
-		}
-	}
-	findings := func(filter storagev1.FindingFilter) func(ctx context.Context) (int, error) {
-		filter.Namespace, filter.Limit = ns, findingLimit
-		return func(ctx context.Context) (int, error) { return perfLenPage(store.ListFindings(ctx, filter)) }
-	}
-	return []perfRead{
-		{"ListSessions (whole namespace)", func(ctx context.Context) (int, error) {
+	reads := []perfRead{
+		{name: "ListSessions (whole namespace)", run: func(ctx context.Context) (int, error) {
 			return perfLen(store.ListSessions(ctx, ns))
 		}},
-		{"ListSessionsPage page 1", func(ctx context.Context) (int, error) {
-			return perfLenPage(store.ListSessionsPage(ctx, ns, nil, sessionLimit, ""))
-		}},
-		{"ListSessionsPage page 1, no gateway", func(ctx context.Context) (int, error) {
+		perfFirstPage("ListSessionsPage page 1", sessionPages),
+		{name: "ListSessionsPage page 1, no gateway", run: func(ctx context.Context) (int, error) {
 			return perfLenPage(store.ListSessionsPage(ctx, ns, nil, sessionLimit, storagev1.SessionTypeGateway))
 		}},
-		{fmt.Sprintf("ListSessionsPage page %d (deep)", sessionPage), func(ctx context.Context) (int, error) {
-			return perfLenPage(store.ListSessionsPage(ctx, ns, sessionCursor, sessionLimit, ""))
-		}},
-		{"GetSession (with transcript)", func(ctx context.Context) (int, error) {
+	}
+	reads = append(reads, perfDeepReads(t, cfg, details, "ListSessionsPage", sessionLimit, sessionPages)...)
+	return append(reads,
+		perfRead{name: "GetSession (with transcript)", run: func(ctx context.Context) (int, error) {
 			session, err := store.GetSession(ctx, ns, task.session)
 			if err != nil {
 				return 0, err
 			}
 			return len(session.Messages), nil
 		}},
-		{"LoadTranscript (all)", func(ctx context.Context) (int, error) {
+		perfRead{name: "LoadTranscript (all)", run: func(ctx context.Context) (int, error) {
 			return perfLen(store.LoadTranscript(ctx, ns, task.session, 0))
 		}},
-		{"LoadTranscript (last 10)", func(ctx context.Context) (int, error) {
+		perfRead{name: "LoadTranscript (last 10)", run: func(ctx context.Context) (int, error) {
 			return perfLen(store.LoadTranscript(ctx, ns, task.session, 10))
 		}},
-		{"ListExecutionEvents (task stream)", func(ctx context.Context) (int, error) {
-			return perfLen(store.ListExecutionEvents(ctx, storagev1.ExecutionEventFilter{Namespace: ns, StreamID: task.name}))
-		}},
-		{"ListExecutionEvents (tail after seq 40)", func(ctx context.Context) (int, error) {
-			return perfLen(store.ListExecutionEvents(ctx, storagev1.ExecutionEventFilter{Namespace: ns, StreamID: task.name, AfterSeq: 40}))
-		}},
-		{"ListExecutionEvents (by type)", func(ctx context.Context) (int, error) {
-			return perfLen(store.ListExecutionEvents(ctx, storagev1.ExecutionEventFilter{Namespace: ns, StreamID: task.name,
-				EventTypes: []string{storagev1.ExecutionEventTypeToolCallStarted, storagev1.ExecutionEventTypeToolCallCompleted}}))
-		}},
-		{"ListExecutionEvents (by task name)", func(ctx context.Context) (int, error) {
-			return perfLen(store.ListExecutionEvents(ctx, storagev1.ExecutionEventFilter{Namespace: ns, TaskName: task.name}))
-		}},
-		{"ListSessionExecutionEvents", func(ctx context.Context) (int, error) {
+		search("SearchTranscript common term", storagev1.TranscriptSearchFilter{Query: perfCommonTerm}),
+		search("SearchTranscript sparse term (1 in 100)", storagev1.TranscriptSearchFilter{Query: perfSparseTerm}),
+		search("SearchTranscript rare term", storagev1.TranscriptSearchFilter{Query: perfRareTerm}),
+		search("SearchTranscript missing term", storagev1.TranscriptSearchFilter{Query: perfMissingTerm}),
+		search("SearchTranscript two terms, one role", storagev1.TranscriptSearchFilter{
+			Query: perfCommonTerm + " rollback", Roles: []string{"assistant"}, Limit: 50}),
+		search("SearchTranscript missing term, one session", storagev1.TranscriptSearchFilter{
+			Query: perfMissingTerm, SessionName: task.session}),
+	)
+}
+
+// perfTaskReads are the reads of one Task's events, result and usage, and
+// the usage reports of the first namespace.
+func perfTaskReads(d *perfDataset, store *pgstore.Store, details perfReadDetails) []perfRead {
+	ns := perfNamespace(0)
+	task, streams, sessions := perfSample(d)
+	events := func(name string, filter storagev1.ExecutionEventFilter) perfRead {
+		filter.Namespace = ns
+		return perfRead{name: name, run: func(ctx context.Context) (int, error) { return perfLen(store.ListExecutionEvents(ctx, filter)) }}
+	}
+	// The seeded history ends when the dataset was seeded, however long ago.
+	seededFrom, seededUntil := d.meta.Base, d.meta.Base.Add(perfSeedWindow)
+	usage := func(name string, filter storagev1.UsageFilter) perfRead {
+		if len(filter.Namespaces) == 0 {
+			filter.Namespaces = []string{ns}
+		}
+		return perfRead{name: name, run: func(ctx context.Context) (int, error) {
+			data, err := store.LoadUsage(ctx, filter)
+			return len(data.Tasks) + len(data.Observations) + len(data.Works), err
+		}}
+	}
+	// Every seeded namespace, and none of the namespaces a concurrency run
+	// adds, so the report reads the same records after one.
+	seeded := make([]string, d.sizes.Namespaces)
+	for i := range seeded {
+		seeded[i] = perfNamespace(i)
+	}
+	const manyStreams, manySessions = "GetLatestExecutionEventSeqs (many streams)", "ListUsageTasksInSessions (many sessions)"
+	details[manyStreams] = perfReadDetail{note: fmt.Sprintf("%d streams", len(streams))}
+	details[manySessions] = perfReadDetail{note: fmt.Sprintf("%d sessions", len(sessions))}
+	return []perfRead{
+		events("ListExecutionEvents (task stream)", storagev1.ExecutionEventFilter{StreamID: task.name}),
+		events("ListExecutionEvents (tail after seq 40)", storagev1.ExecutionEventFilter{StreamID: task.name, AfterSeq: 40}),
+		events("ListExecutionEvents (by type)", storagev1.ExecutionEventFilter{StreamID: task.name,
+			EventTypes: []string{storagev1.ExecutionEventTypeToolCallStarted, storagev1.ExecutionEventTypeToolCallCompleted}}),
+		events("ListExecutionEvents (by task name)", storagev1.ExecutionEventFilter{TaskName: task.name}),
+		{name: "ListSessionExecutionEvents", run: func(ctx context.Context) (int, error) {
 			return perfLenPage(store.ListSessionExecutionEvents(ctx,
 				storagev1.SessionExecutionEventFilter{Namespace: ns, SessionName: task.session}))
 		}},
-		{fmt.Sprintf("GetLatestExecutionEventSeqs (%d streams)", len(streams)), func(ctx context.Context) (int, error) {
+		{name: manyStreams, run: func(ctx context.Context) (int, error) {
 			seqs, err := store.GetLatestExecutionEventSeqs(ctx, ns, storagev1.ExecutionEventStreamTypeTask, streams)
 			return len(seqs), err
 		}},
-		{"GetResult", func(ctx context.Context) (int, error) {
+		{name: "GetResult", run: func(ctx context.Context) (int, error) {
 			_, err := store.GetResult(ctx, ns, task.name)
 			return 1, err
 		}},
-		{"LoadUsage (namespace, all time)", usage(storagev1.UsageFilter{})},
-		{"LoadUsage (namespace, last 7 days)", usage(storagev1.UsageFilter{
-			From: seededUntil.Add(-7 * 24 * time.Hour), Until: seededUntil})},
-		{"LoadUsage (namespace, one model)", usage(storagev1.UsageFilter{Model: "model-b"})},
-		{"LoadUsage (namespace, one repository)", usage(storagev1.UsageFilter{Repository: "perf/repo-0"})},
-		{"ListTaskCounterObservations", func(ctx context.Context) (int, error) {
+		usage("LoadUsage (namespace, all time)", storagev1.UsageFilter{}),
+		usage("LoadUsage (namespace, last 7 days)", storagev1.UsageFilter{From: seededUntil.Add(-7 * 24 * time.Hour), Until: seededUntil}),
+		usage("LoadUsage (namespace, whole seeded window)", storagev1.UsageFilter{From: seededFrom, Until: seededUntil}),
+		usage("LoadUsage (every seeded namespace, whole seeded window)", storagev1.UsageFilter{
+			Namespaces: seeded, From: seededFrom, Until: seededUntil}),
+		usage("LoadUsage (namespace, one model)", storagev1.UsageFilter{Model: "model-b"}),
+		usage("LoadUsage (namespace, one repository)", storagev1.UsageFilter{Repository: "perf/repo-0"}),
+		{name: "ListTaskCounterObservations", run: func(ctx context.Context) (int, error) {
 			return perfLen(store.ListTaskCounterObservations(ctx, ns, task.uid))
 		}},
-		{fmt.Sprintf("ListUsageTasksInSessions (%d sessions)", len(sessions)), func(ctx context.Context) (int, error) {
+		{name: manySessions, run: func(ctx context.Context) (int, error) {
 			return perfLen(store.ListUsageTasksInSessions(ctx, ns, "", sessions, time.Time{}, 100))
 		}},
-		{"SearchTranscript common term", search(storagev1.TranscriptSearchFilter{Query: perfCommonTerm})},
-		{"SearchTranscript sparse term (1 in 100)", search(storagev1.TranscriptSearchFilter{Query: perfSparseTerm})},
-		{"SearchTranscript rare term", search(storagev1.TranscriptSearchFilter{Query: perfRareTerm})},
-		{"SearchTranscript missing term", search(storagev1.TranscriptSearchFilter{Query: perfMissingTerm})},
-		{"SearchTranscript two terms, one role", search(storagev1.TranscriptSearchFilter{
-			Query: perfCommonTerm + " rollback", Roles: []string{"assistant"}, Limit: 50})},
-		{"SearchTranscript missing term, one session", search(storagev1.TranscriptSearchFilter{
-			Query: perfMissingTerm, SessionName: task.session})},
-		{"ListFindings repo page 1", findings(storagev1.FindingFilter{RepositoryScan: perfMainRepo})},
-		{fmt.Sprintf("ListFindings repo page %d (deep)", findingPage), findings(storagev1.FindingFilter{
-			RepositoryScan: perfMainRepo, Cursor: offsetCursor(findingOffset)})},
-		{"ListFindings repo, high and open", findings(storagev1.FindingFilter{
-			RepositoryScan: perfMainRepo, Severity: "high", State: "open"})},
-		{"ListFindings repo, one slice", findings(storagev1.FindingFilter{RepositoryScan: perfMainRepo, SliceID: "slice-0000"})},
-		{"ListFindings repo, recommended page 1", findings(storagev1.FindingFilter{RepositoryScan: perfMainRepo, Recommended: true})},
-		{fmt.Sprintf("ListFindings repo, recommended page %d (deep)", recommendedPage), findings(storagev1.FindingFilter{
-			RepositoryScan: perfMainRepo, Recommended: true, Cursor: offsetCursor(recommendedOffset)})},
-		{"ListFindings namespace page 1", findings(storagev1.FindingFilter{})},
-		{"GetFindingCounts", func(ctx context.Context) (int, error) {
+	}
+}
+
+// perfSecurityReads are the reads of the first namespace's findings, scan
+// runs, review slices, dropped findings and patch proposals.
+func perfSecurityReads(
+	t *testing.T, cfg perfConfig, d *perfDataset, store *pgstore.Store, details perfReadDetails,
+) []perfRead {
+	t.Helper()
+	ns := perfNamespace(0)
+	const findingLimit, runLimit, droppedLimit = 50, 20, 20
+	findings := func(filter storagev1.FindingFilter) perfPager[string] {
+		filter.Namespace, filter.Limit = ns, findingLimit
+		return perfCursorPager(func(ctx context.Context, cursor string) ([]storagev1.Finding, string, error) {
+			page := filter
+			page.Cursor = cursor
+			return store.ListFindings(ctx, page)
+		})
+	}
+	repo := findings(storagev1.FindingFilter{RepositoryScan: perfMainRepo})
+	recommended := findings(storagev1.FindingFilter{RepositoryScan: perfMainRepo, Recommended: true})
+	runs := perfCursorPager(func(ctx context.Context, cursor string) ([]storagev1.ScanRun, string, error) {
+		return store.ListScanRuns(ctx, ns, perfMainRepo, runLimit, cursor)
+	})
+	dropped := perfCursorPager(func(ctx context.Context, cursor string) ([]storagev1.DroppedFinding, string, error) {
+		return store.ListDroppedFindings(ctx, storagev1.DroppedFindingFilter{
+			Namespace: ns, RepositoryScan: perfMainRepo, Limit: droppedLimit, Cursor: cursor})
+	})
+	proposals := func(name string, finding int) perfRead {
+		return perfRead{name: name, run: func(ctx context.Context) (int, error) {
+			return perfLen(store.ListPatchProposals(ctx, ns, perfFindingID(finding)))
+		}}
+	}
+
+	reads := []perfRead{perfFirstPage("ListFindings repo page 1", repo)}
+	reads = append(reads, perfDeepReads(t, cfg, details, "ListFindings repo", findingLimit, repo)...)
+	reads = append(reads,
+		perfFirstPage("ListFindings repo, high and open", findings(storagev1.FindingFilter{
+			RepositoryScan: perfMainRepo, Severity: "high", State: "open"})),
+		perfFirstPage("ListFindings repo, one slice", findings(storagev1.FindingFilter{
+			RepositoryScan: perfMainRepo, SliceID: "slice-0000"})),
+		// The filters below match fewer findings than a page holds, so the
+		// list reads on until it has seen every finding of the RepositoryScan.
+		perfFirstPage("ListFindings repo, one scan run (few)", findings(storagev1.FindingFilter{
+			RepositoryScan: perfMainRepo, ScanRunID: perfScanRunID(perfMainRepo, 0)})),
+		perfFirstPage("ListFindings repo, one file (few)", findings(storagev1.FindingFilter{
+			RepositoryScan: perfMainRepo, FilePath: perfFindingPath(0)})),
+		perfFirstPage("ListFindings repo, recommended page 1", recommended),
+	)
+	reads = append(reads, perfDeepReads(t, cfg, details, "ListFindings repo, recommended", findingLimit, recommended)...)
+	reads = append(reads,
+		perfFirstPage("ListFindings namespace page 1", findings(storagev1.FindingFilter{})),
+		perfRead{name: "GetFindingCounts", run: func(ctx context.Context) (int, error) {
 			counts, err := store.GetFindingCounts(ctx, ns, perfMainRepo)
 			return int(counts.Total), err
 		}},
-		{"ListScanRuns page 1", func(ctx context.Context) (int, error) {
-			return perfLenPage(store.ListScanRuns(ctx, ns, perfMainRepo, runLimit, ""))
-		}},
-		{fmt.Sprintf("ListScanRuns page %d (deep)", runPage), func(ctx context.Context) (int, error) {
-			return perfLenPage(store.ListScanRuns(ctx, ns, perfMainRepo, runLimit, offsetCursor(runOffset)))
-		}},
-		{"ListReviewSlices", func(ctx context.Context) (int, error) {
+		proposals("ListPatchProposals (finding with many duplicates)", 0),
+		proposals("ListPatchProposals (a duplicate of that finding)", perfHubFirst),
+		proposals("ListPatchProposals (finding without duplicates)", perfProposalFinding(d.sizes, 1)),
+		perfFirstPage("ListScanRuns page 1", runs),
+	)
+	reads = append(reads, perfDeepReads(t, cfg, details, "ListScanRuns", runLimit, runs)...)
+	reads = append(reads,
+		perfRead{name: "ListReviewSlices", run: func(ctx context.Context) (int, error) {
 			return perfLenPage(store.ListReviewSlices(ctx, storagev1.ReviewSliceFilter{Namespace: ns, RepositoryScan: perfMainRepo}))
 		}},
-		{"ListDroppedFindings (one run)", func(ctx context.Context) (int, error) {
+		perfFirstPage("ListDroppedFindings page 1", dropped),
+	)
+	reads = append(reads, perfDeepReads(t, cfg, details, "ListDroppedFindings", droppedLimit, dropped)...)
+	return append(reads,
+		perfRead{name: "ListDroppedFindings (one run)", run: func(ctx context.Context) (int, error) {
 			return perfLenPage(store.ListDroppedFindings(ctx, storagev1.DroppedFindingFilter{
 				Namespace: ns, RepositoryScan: perfMainRepo, ScanRunID: perfScanRunID(perfMainRepo, 0)}))
 		}},
-		{"ListDroppedFindings (reason contains)", func(ctx context.Context) (int, error) {
+		perfRead{name: "ListDroppedFindings (reason contains)", run: func(ctx context.Context) (int, error) {
 			return perfLenPage(store.ListDroppedFindings(ctx, storagev1.DroppedFindingFilter{
 				Namespace: ns, RepositoryScan: perfMainRepo, ReasonContains: "confidence"}))
 		}},
-		{"ListMonitorRuns page 1", func(ctx context.Context) (int, error) {
-			return perfLenPage(store.ListMonitorRuns(ctx, storagev1.MonitorRunFilter{Namespace: ns, Limit: monitorLimit}))
-		}},
-		{fmt.Sprintf("ListMonitorRuns page %d (deep)", monitorRunPage), func(ctx context.Context) (int, error) {
-			return perfLenPage(store.ListMonitorRuns(ctx,
-				storagev1.MonitorRunFilter{Namespace: ns, Limit: monitorLimit, Cursor: monitorRunCursor}))
-		}},
-		{"ListMonitorRuns one monitor", func(ctx context.Context) (int, error) {
-			return perfLenPage(store.ListMonitorRuns(ctx,
-				storagev1.MonitorRunFilter{Namespace: ns, MonitorName: "monitor-03", Limit: monitorLimit}))
-		}},
-		{"ListMonitorItems page 1", func(ctx context.Context) (int, error) {
-			return perfLenPage(store.ListMonitorItems(ctx, storagev1.MonitorItemFilter{Namespace: ns, Limit: monitorLimit}))
-		}},
-		{fmt.Sprintf("ListMonitorItems page %d (deep)", monitorItemPage), func(ctx context.Context) (int, error) {
-			return perfLenPage(store.ListMonitorItems(ctx,
-				storagev1.MonitorItemFilter{Namespace: ns, Limit: monitorLimit, Cursor: monitorItemCursor}))
-		}},
-		{"ListMonitorItems open pull requests", func(ctx context.Context) (int, error) {
-			return perfLenPage(store.ListMonitorItems(ctx, storagev1.MonitorItemFilter{
-				Namespace: ns, MonitorName: "monitor-03", Kind: "pull_request", State: "open", Limit: monitorLimit}))
-		}},
-		{"ListWorkActions page 1", func(ctx context.Context) (int, error) {
-			return perfLenPage(store.ListWorkActions(ctx, storagev1.WorkActionFilter{Namespace: ns, Limit: monitorLimit}))
-		}},
-		{fmt.Sprintf("ListWorkActions page %d (deep)", workActionPage), func(ctx context.Context) (int, error) {
-			return perfLenPage(store.ListWorkActions(ctx,
-				storagev1.WorkActionFilter{Namespace: ns, Limit: monitorLimit, Cursor: workActionCursor}))
-		}},
-		{"ListWorkActions queued", func(ctx context.Context) (int, error) {
-			return perfLenPage(store.ListWorkActions(ctx,
-				storagev1.WorkActionFilter{Namespace: ns, Status: storagev1.WorkActionStatusQueued, Limit: monitorLimit}))
-		}},
-		{"ListActionRecords page 1", func(ctx context.Context) (int, error) {
-			return perfLenPage(store.ListActionRecords(ctx, storagev1.ActionRecordFilter{Namespace: ns, Limit: monitorLimit}))
-		}},
-		{"ListReviewRecords page 1", func(ctx context.Context) (int, error) {
-			return perfLenPage(store.ListReviewRecords(ctx, storagev1.ReviewRecordFilter{Namespace: ns, Limit: monitorLimit}))
-		}},
-		{"ListMonitorEvents page 1", func(ctx context.Context) (int, error) {
-			return perfLenPage(store.ListMonitorEvents(ctx, storagev1.MonitorEventFilter{Namespace: ns, Limit: monitorLimit}))
-		}},
-		{fmt.Sprintf("ListMonitorEvents page %d (deep)", monitorEventPage), func(ctx context.Context) (int, error) {
-			return perfLenPage(store.ListMonitorEvents(ctx,
-				storagev1.MonitorEventFilter{Namespace: ns, Limit: monitorLimit, Cursor: monitorEventCursor}))
-		}},
-		{"ListMonitorEvents one run", func(ctx context.Context) (int, error) {
-			return perfLenPage(store.ListMonitorEvents(ctx,
-				storagev1.MonitorEventFilter{Namespace: ns, RunID: "mrun-000003", Limit: monitorLimit}))
-		}},
-		{"Describe", func(ctx context.Context) (int, error) {
-			_, err := store.Describe(ctx)
-			return 1, err
-		}},
-		{"HealthCheck", func(ctx context.Context) (int, error) { return 1, store.HealthCheck(ctx) }},
+	)
+}
+
+// perfMonitorReads are the reads of the first namespace's repository
+// monitor records.
+func perfMonitorReads(
+	t *testing.T, cfg perfConfig, d *perfDataset, store *pgstore.Store, details perfReadDetails,
+) []perfRead {
+	t.Helper()
+	ns := perfNamespace(0)
+	const limit = 20
+	runs := func(filter storagev1.MonitorRunFilter) perfPager[string] {
+		filter.Namespace, filter.Limit = ns, limit
+		return perfCursorPager(func(ctx context.Context, cursor string) ([]storagev1.MonitorRun, string, error) {
+			page := filter
+			page.Cursor = cursor
+			return store.ListMonitorRuns(ctx, page)
+		})
 	}
+	items := func(filter storagev1.MonitorItemFilter) perfPager[string] {
+		filter.Namespace, filter.Limit = ns, limit
+		return perfCursorPager(func(ctx context.Context, cursor string) ([]storagev1.MonitorItem, string, error) {
+			page := filter
+			page.Cursor = cursor
+			return store.ListMonitorItems(ctx, page)
+		})
+	}
+	actions := func(filter storagev1.WorkActionFilter) perfPager[string] {
+		filter.Namespace, filter.Limit = ns, limit
+		return perfCursorPager(func(ctx context.Context, cursor string) ([]storagev1.WorkAction, string, error) {
+			page := filter
+			page.Cursor = cursor
+			return store.ListWorkActions(ctx, page)
+		})
+	}
+	events := func(filter storagev1.MonitorEventFilter) perfPager[string] {
+		filter.Namespace, filter.Limit = ns, limit
+		return perfCursorPager(func(ctx context.Context, cursor string) ([]storagev1.MonitorEvent, string, error) {
+			page := filter
+			page.Cursor = cursor
+			return store.ListMonitorEvents(ctx, page)
+		})
+	}
+	actionRecords := perfCursorPager(func(ctx context.Context, cursor string) ([]storagev1.ActionRecord, string, error) {
+		return store.ListActionRecords(ctx, storagev1.ActionRecordFilter{Namespace: ns, Limit: limit, Cursor: cursor})
+	})
+	reviewRecords := perfCursorPager(func(ctx context.Context, cursor string) ([]storagev1.ReviewRecord, string, error) {
+		return store.ListReviewRecords(ctx, storagev1.ReviewRecordFilter{Namespace: ns, Limit: limit, Cursor: cursor})
+	})
+	// One seeded record's run, target and item: each filter below matches
+	// fewer records than a page holds, among all of the namespace's.
+	const one = 3
+	oneRun := fmt.Sprintf("mrun-%06d", one)
+
+	reads := []perfRead{perfFirstPage("ListMonitorRuns page 1", runs(storagev1.MonitorRunFilter{}))}
+	reads = append(reads, perfDeepReads(t, cfg, details, "ListMonitorRuns", limit, runs(storagev1.MonitorRunFilter{}))...)
+	reads = append(reads,
+		perfFirstPage("ListMonitorRuns one monitor", runs(storagev1.MonitorRunFilter{MonitorName: "monitor-03"})),
+		perfFirstPage("ListMonitorRuns one target (few)", runs(storagev1.MonitorRunFilter{
+			TargetKind: perfMonitorKind(one), TargetNumber: int64(1 + one%500)})),
+		perfFirstPage("ListMonitorItems page 1", items(storagev1.MonitorItemFilter{})),
+	)
+	reads = append(reads, perfDeepReads(t, cfg, details, "ListMonitorItems", limit, items(storagev1.MonitorItemFilter{}))...)
+	reads = append(reads,
+		perfFirstPage("ListMonitorItems open pull requests", items(storagev1.MonitorItemFilter{
+			MonitorName: "monitor-03", Kind: "pull_request", State: "open"})),
+		perfFirstPage("ListWorkActions page 1", actions(storagev1.WorkActionFilter{})),
+	)
+	reads = append(reads, perfDeepReads(t, cfg, details, "ListWorkActions", limit, actions(storagev1.WorkActionFilter{}))...)
+	reads = append(reads,
+		perfFirstPage("ListWorkActions queued", actions(storagev1.WorkActionFilter{Status: storagev1.WorkActionStatusQueued})),
+		perfFirstPage("ListWorkActions blocked (few)", actions(storagev1.WorkActionFilter{Status: storagev1.WorkActionStatusBlocked})),
+		perfFirstPage("ListWorkActions one run (few)", actions(storagev1.WorkActionFilter{RunID: oneRun})),
+		perfFirstPage("ListActionRecords page 1", actionRecords),
+	)
+	reads = append(reads, perfDeepReads(t, cfg, details, "ListActionRecords", limit, actionRecords)...)
+	reads = append(reads, perfFirstPage("ListReviewRecords page 1", reviewRecords))
+	reads = append(reads, perfDeepReads(t, cfg, details, "ListReviewRecords", limit, reviewRecords)...)
+	reads = append(reads, perfFirstPage("ListMonitorEvents page 1", events(storagev1.MonitorEventFilter{})))
+	reads = append(reads, perfDeepReads(t, cfg, details, "ListMonitorEvents", limit, events(storagev1.MonitorEventFilter{}))...)
+	return append(reads,
+		perfFirstPage("ListMonitorEvents one run (few)", events(storagev1.MonitorEventFilter{RunID: oneRun})),
+		perfFirstPage("ListMonitorEvents one item (few)", events(storagev1.MonitorEventFilter{
+			ItemKind: perfMonitorKind(one), ItemNumber: int64(1 + one%d.sizes.MonitorItems)})),
+	)
+}
+
+// perfGatewayCursor is the key of a page's last Gateway event, which the
+// next page comes before.
+type perfGatewayCursor struct {
+	createdAt *time.Time
+	id        string
+}
+
+// perfGatewayReads are the reads of the first namespace's Gateway events.
+func perfGatewayReads(t *testing.T, cfg perfConfig, store *pgstore.Store, details perfReadDetails) []perfRead {
+	t.Helper()
+	ns := perfNamespace(0)
+	const limit = 50
+	list := func(name string, filter storagev1.GatewayEventFilter) perfRead {
+		filter.Limit = limit
+		return perfRead{name: name, run: func(ctx context.Context) (int, error) { return perfLen(store.ListGatewayEvents(ctx, filter)) }}
+	}
+	pages := func(ctx context.Context, cursor perfGatewayCursor) (int, perfGatewayCursor, bool, error) {
+		events, err := store.ListGatewayEvents(ctx, storagev1.GatewayEventFilter{
+			Namespace: ns, BeforeCreatedAt: cursor.createdAt, BeforeID: cursor.id, Limit: limit})
+		if err != nil || len(events) == 0 {
+			return 0, perfGatewayCursor{}, false, err
+		}
+		last := events[len(events)-1]
+		return len(events), perfGatewayCursor{createdAt: &last.CreatedAt, id: last.ID}, len(events) == limit, nil
+	}
+	now := time.Now().UTC()
+	reads := []perfRead{perfFirstPage("ListGatewayEvents page 1", pages)}
+	reads = append(reads, perfDeepReads(t, cfg, details, "ListGatewayEvents", limit, pages)...)
+	return append(reads,
+		list("ListGatewayEvents dead-lettered (few)", storagev1.GatewayEventFilter{
+			Namespace: ns, States: []storagev1.GatewayEventState{storagev1.GatewayEventDeadLettered}}),
+		list("ListGatewayEvents one session", storagev1.GatewayEventFilter{Namespace: ns, SessionName: perfGatewaySession(0)}),
+		// The dispatcher's scan for the events it may claim.
+		list("ListGatewayEvents due, heads of their sessions", storagev1.GatewayEventFilter{
+			States: []storagev1.GatewayEventState{storagev1.GatewayEventQueued}, DueBefore: &now, OrderByNextAttempt: true,
+			SessionHeadOnly: true}),
+		perfRead{name: "GetGatewayQueueStats", run: func(ctx context.Context) (int, error) {
+			stats, err := store.GetGatewayQueueStats(ctx, ns)
+			return stats.PendingEvents, err
+		}},
+	)
+}
+
+// perfLoadReads are the dashboard reads the readers of TestPerfMixed repeat
+// while Tasks run: what an open dashboard polls, without the whole-namespace
+// reads and the walks, so each read is repeated often enough for its
+// distribution. With ORKA_PERF_READS they are the single-call reads it
+// names.
+func perfLoadReads(t *testing.T, cfg perfConfig, d *perfDataset, store *pgstore.Store) []perfRead {
+	t.Helper()
+	all, details := perfDashboardReads(t, cfg, d, store)
+	all = slices.DeleteFunc(all, func(read perfRead) bool { return details[read.name].calls > 1 })
+	if len(cfg.reads) > 0 {
+		if len(all) == 0 {
+			t.Fatalf("ORKA_PERF_READS names only walks, which the readers do not repeat")
+		}
+		return all
+	}
+	names := []string{
+		"ListSessionsPage page 1", "ListSessionsPage deep page", "GetSession (with transcript)", "LoadTranscript (last 10)",
+		"SearchTranscript sparse term (1 in 100)", "ListExecutionEvents (task stream)", "ListExecutionEvents (tail after seq 40)",
+		"ListSessionExecutionEvents", "GetLatestExecutionEventSeqs (many streams)", "GetResult",
+		"LoadUsage (namespace, last 7 days)", "ListTaskCounterObservations", "ListUsageTasksInSessions (many sessions)",
+		"ListFindings repo page 1", "ListFindings repo deep page", "ListFindings repo, high and open",
+		"ListFindings repo, one scan run (few)", "GetFindingCounts", "ListPatchProposals (finding with many duplicates)",
+		"ListScanRuns page 1", "ListMonitorRuns page 1", "ListMonitorItems page 1", "ListWorkActions page 1",
+		"ListWorkActions blocked (few)", "ListMonitorEvents page 1", "ListMonitorEvents deep page",
+		"ListMonitorEvents one run (few)", "ListGatewayEvents page 1", "GetGatewayQueueStats",
+	}
+	reads := make([]perfRead, 0, len(names))
+	for _, name := range names {
+		at := slices.IndexFunc(all, func(read perfRead) bool { return read.name == name })
+		if at < 0 {
+			t.Fatalf("no dashboard read is named %q", name)
+		}
+		reads = append(reads, all[at])
+	}
+	return reads
 }
 
 // TestPerfDashboard times each dashboard read on the seeded dataset: after
 // the warm-up iterations, which also take each cached statement past the
 // executions PostgreSQL plans for its arguments, it reports the latency
-// distribution of the timed ones and how many records the read returned.
+// distribution of the timed ones and how many records the read returned. A
+// walk, which makes one call a page, is timed ORKA_PERF_WALK_ITERATIONS
+// times after one more walk.
 func TestPerfDashboard(t *testing.T) {
 	cfg := perfLoadConfig(t)
 	d := perfSeededDataset(t, cfg)
-	reads := perfDashboardReads(t, d)
+	reads, details := perfDashboardReads(t, cfg, d, d.store)
 	rows := make([]string, 0, len(reads))
 	var empty []string
 	for _, read := range reads {
-		samples := make([]time.Duration, 0, cfg.iterations)
+		detail := details[read.name]
+		warmup, iterations, calls := cfg.warmup, cfg.iterations, 1
+		if detail.calls > 1 {
+			warmup, iterations, calls = 1, cfg.walkIterations, detail.calls
+		}
+		samples := make([]time.Duration, 0, iterations)
 		records := 0
-		for i := range cfg.warmup + cfg.iterations {
+		for i := range warmup + iterations {
 			ctx, cancel := context.WithTimeout(t.Context(), perfCallTimeout)
 			start := time.Now()
 			n, err := read.run(ctx)
@@ -2164,22 +2971,23 @@ func TestPerfDashboard(t *testing.T) {
 				t.Errorf("%s: %v", read.name, err)
 				break
 			}
-			if records = n; i >= cfg.warmup {
+			if records = n; i >= warmup {
 				samples = append(samples, elapsed)
 			}
 		}
 		s := perfSummarize(samples)
-		note := ""
+		note := detail.note
 		if records == 0 {
-			note = "returned nothing"
+			note = strings.TrimPrefix(note+"; returned nothing", "; ")
 			empty = append(empty, read.name)
 		}
-		rows = append(rows, fmt.Sprintf("%s\t%d\t%s\t%s\t%s\t%s\t%s", read.name, records, perfMS(s.p50), perfMS(s.p95),
+		rows = append(rows, fmt.Sprintf("%s\t%d\t%d\t%s\t%s\t%s\t%s\t%s", read.name, records, calls, perfMS(s.p50), perfMS(s.p95),
 			perfMS(s.p99), perfMS(s.max), note))
+		perfDashboardCSV.row(cfg.scale, read.name, records, calls, s.n, s.p50, s.p95, s.p99, s.max, s.mean, note)
 	}
-	t.Logf("dashboard reads on %s (scale %g, %d Tasks, %d findings): %d timed iterations after %d warm-up, one reader,"+
-		" main pool of %d\n%s", d.schema, cfg.scale, d.sizes.Tasks, d.sizes.Findings, cfg.iterations, cfg.warmup, cfg.maxConns,
-		perfTable("read\trecords\tp50 ms\tp95 ms\tp99 ms\tmax ms\t", rows))
+	t.Logf("dashboard reads on %s (scale %g, %d Tasks, %d findings): %d timed iterations after %d warm-up, and %d of a walk,"+
+		" one reader, main pool of %d\n%s", d.schema, cfg.scale, d.sizes.Tasks, d.sizes.Findings, cfg.iterations, cfg.warmup,
+		cfg.walkIterations, cfg.maxConns, perfTable("read\trecords\tcalls\tp50 ms\tp95 ms\tp99 ms\tmax ms\t", rows))
 	if len(empty) > 0 {
 		t.Logf("reads that returned nothing, expected only of the missing-term searches: %s", strings.Join(empty, "; "))
 	}
@@ -2193,8 +3001,7 @@ func TestPerfDashboard(t *testing.T) {
 func perfExplainReads(t *testing.T, d *perfDataset, reads []perfRead, parts []string) {
 	t.Helper()
 	for _, read := range reads {
-		lower := strings.ToLower(read.name)
-		if len(parts) > 0 && !slices.ContainsFunc(parts, func(part string) bool { return strings.Contains(lower, part) }) {
+		if len(parts) > 0 && !perfNamed(read.name, parts) {
 			continue
 		}
 		statements := d.capture.record(func() {
@@ -2221,7 +3028,9 @@ func TestPerfExplain(t *testing.T) {
 	case cfg.explainWrites:
 		task := perfLiveTask("explain", "perf-live-explain", 0, 0)
 		var runErr error
-		statements := d.capture.record(func() { runErr = d.writer.runTask(t.Context(), perfNewRecorder(), task, perfDefaultMix) })
+		statements := d.capture.record(func() {
+			_, _, runErr = d.writer.lifecycle(t.Context(), perfNewRecorder(), task, cfg.lifecycle())
+		})
 		if runErr != nil {
 			t.Fatalf("run a Task lifecycle: %v", runErr)
 		}
@@ -2229,7 +3038,8 @@ func TestPerfExplain(t *testing.T) {
 		// is reported as not explained; its reads and upserts are explained.
 		perfExplainStatements(t, d, "task lifecycle", statements)
 	default:
-		perfExplainReads(t, d, perfDashboardReads(t, d), cfg.explainReads)
+		reads, _ := perfDashboardReads(t, cfg, d, d.store)
+		perfExplainReads(t, d, reads, cfg.explainReads)
 	}
 }
 
@@ -2306,35 +3116,151 @@ func (s *perfWaitSampler) report() string {
 	return b.String()
 }
 
+// perfReaders are goroutines that repeat dashboard reads, as open
+// dashboards do, on the Store the Task lifecycles write through.
+type perfReaders struct {
+	reads []perfRead
+	n     int
+}
+
+// warm makes every read warmup times on each connection of pool, the main
+// pool of the Store the reads go through, so that no read in a window is the
+// first to prepare its statements on a connection, or one of the first few,
+// which PostgreSQL plans for their arguments. It holds every connection but
+// one, which the reads then use.
+func (r *perfReaders) warm(t *testing.T, pool *pgxpool.Pool, warmup int) {
+	t.Helper()
+	ctx := t.Context()
+	held := make([]*pgxpool.Conn, pool.Config().MaxConns)
+	defer func() {
+		for _, conn := range held {
+			if conn != nil {
+				conn.Release()
+			}
+		}
+	}()
+	for i := range held {
+		conn, err := pool.Acquire(ctx)
+		if err != nil {
+			t.Fatalf("hold the main pool: %v", err)
+		}
+		held[i] = conn
+	}
+	for i := range held {
+		held[i].Release()
+		held[i] = nil
+		for _, read := range r.reads {
+			for range warmup {
+				if _, err := read.run(ctx); err != nil {
+					t.Fatalf("%s: %v", read.name, err)
+				}
+			}
+		}
+		conn, err := pool.Acquire(ctx)
+		if err != nil {
+			t.Fatalf("hold the main pool: %v", err)
+		}
+		held[i] = conn
+	}
+}
+
+// run has every reader repeat the reads in turn until the time, each from a
+// read of its own so they do not move in step, and returns what they
+// recorded.
+func (r *perfReaders) run(ctx context.Context, until time.Time) *perfRecorder {
+	var (
+		mu     sync.Mutex
+		merged = perfNewRecorder()
+		wg     sync.WaitGroup
+	)
+	for reader := range r.n {
+		wg.Go(func() {
+			rec := perfNewRecorder()
+			rec.window = until
+			first := reader * len(r.reads) / r.n
+			for i := first; ctx.Err() == nil && time.Now().Before(until); i++ {
+				read := r.reads[i%len(r.reads)]
+				_ = rec.time(perfReadCall, read.name, func() error {
+					callCtx, cancel := context.WithTimeout(ctx, perfCallTimeout)
+					defer cancel()
+					_, err := read.run(callCtx)
+					return err
+				})
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			merged.merge(rec)
+		})
+	}
+	wg.Wait()
+	return merged
+}
+
 // perfLevelResult is the outcome of one concurrency level.
 type perfLevelResult struct {
-	goroutines, maxConns   int
-	lifecycles, failed     int
-	writes, windowWrites   int
-	failedWrites, resent   int
-	window                 time.Duration
-	lifecycle              perfSummary
+	goroutines, readers, maxConns int
+	lifecycles, failed            int
+	window                        time.Duration
+	// windowWrites and windowReads are the writes and the dashboard reads
+	// that succeeded inside the window.
+	windowWrites, windowReads int
+	// writes and fenceReads are the lifecycles' calls over the whole run, and
+	// reads the dashboard readers' while the lifecycles ran.
+	writes, fenceReads, reads perfCalls
+	lifecycle, cleanup        perfSummary
+	// read is the latency of every dashboard read made under the load, and
+	// idle of those made before it.
+	read, idle             perfSummary
 	retries                int64
 	acquires, emptyAcquire int64
 	acquireWait            time.Duration
 }
 
+func (r perfLevelResult) writesPerSecond() float64 {
+	return float64(r.windowWrites) / r.window.Seconds()
+}
+
 // TestPerfConcurrentTasks runs Task lifecycles from N goroutines against a
 // Store whose main pool holds ORKA_PERF_MAXCONNS connections, for
 // ORKA_PERF_DURATION a level, and reports throughput, the latency of each
-// write method, the transactions the Store ran again after a serialization
-// failure or deadlock and the statements those hit, how the pool's acquires
-// went and what the backends waited for. The Tasks share
-// ORKA_PERF_NAMESPACES namespaces: usage observations take a per-namespace
-// sequence, so fewer namespaces means more contention. It runs on the seeded
+// method, the transactions the Store ran again after a serialization
+// failure or deadlock and the statements those hit, the writes a cleanup
+// refused, how the pool's acquires went and what the backends waited for.
+// The Tasks share ORKA_PERF_NAMESPACES namespaces: usage observations take a
+// per-namespace sequence and a Task's cleanup advances its namespace's
+// cleanup generation, under which every worker of the namespace appends its
+// events, so fewer namespaces means more contention. It runs on the seeded
 // dataset, or on an empty one with ORKA_PERF_EMPTY=1.
 //
 // Throughput is what committed inside the window. Each goroutine then
 // finishes the lifecycle it is in, so every level completes lifecycles
 // however long one takes; those count in the latencies and not in the
-// throughput.
-func TestPerfConcurrentTasks(t *testing.T) {
+// throughput. A window shorter than a lifecycle still measures writes a
+// second and retries per write, and too few lifecycles for their
+// percentiles.
+func TestPerfConcurrentTasks(t *testing.T) { perfRunLevels(t, "concurrent", false) }
+
+// TestPerfMixed is TestPerfConcurrentTasks with ORKA_PERF_READERS goroutines
+// repeating dashboard reads of the seeded dataset on the same Store and
+// pool: the dashboard while many Tasks run. Every connection of the pool
+// first makes each read ORKA_PERF_WARMUP times; then the readers read for
+// ORKA_PERF_IDLE with no Task running, and then through the window of each
+// level, stopping when it ends. It reports what TestPerfConcurrentTasks does
+// and the latency of the reads under the load next to their idle latency,
+// each read's and all of them together.
+func TestPerfMixed(t *testing.T) { perfRunLevels(t, "mixed", true) }
+
+// perfRunLevels runs every concurrency level of test and reports them
+// together.
+func perfRunLevels(t *testing.T, test string, mixed bool) {
 	cfg := perfLoadConfig(t)
+	readers := 0
+	if mixed {
+		if cfg.empty {
+			t.Fatalf("TestPerfMixed reads the seeded dataset: it does not run with ORKA_PERF_EMPTY=1")
+		}
+		readers = cfg.readers
+	}
 	var d *perfDataset
 	if cfg.empty {
 		d = perfEmptyDataset(t, 2, cfg.randomOpIDs)
@@ -2348,37 +3274,60 @@ func TestPerfConcurrentTasks(t *testing.T) {
 	if int(cfg.maxConns)+16 > maxConnections {
 		t.Fatalf("a main pool of %d does not fit the server's max_connections of %d", cfg.maxConns, maxConnections)
 	}
-	mix := perfDefaultMix
+	lc := cfg.lifecycle()
 	var results []perfLevelResult
 	for _, goroutines := range cfg.concurrency {
 		t.Run(fmt.Sprintf("goroutines=%d", goroutines), func(t *testing.T) {
-			results = append(results, perfRunLevel(t, cfg, d, mix, goroutines))
+			results = append(results, perfRunLevel(t, cfg, d, lc, test, goroutines, readers))
 		})
+	}
+	dataset := "seeded"
+	if cfg.empty {
+		dataset = "empty"
+	}
+	header := "goroutines\tmaxconns\tlifecycles/s\twrites/s\tlifecycles done\tfailed\tlifecycle p50 ms\tp99 ms\tcleanup p50 ms\t" +
+		"provider retries\tper write\tsent again\trefused\tacquires that waited\tmean acquire ms"
+	if mixed {
+		header += "\treaders\treads/s\tread p50 ms\tp95 ms\tp99 ms\tidle p50 ms\tidle p95 ms"
 	}
 	rows := make([]string, 0, len(results))
 	for _, r := range results {
-		writesPerSecond := float64(r.windowWrites) / r.window.Seconds()
-		rows = append(rows, fmt.Sprintf("%d\t%d\t%.1f\t%.0f\t%d\t%d\t%s\t%s\t%d\t%.2f\t%d\t%.0f%%\t%s",
-			r.goroutines, r.maxConns, writesPerSecond/float64(mix.writes()), writesPerSecond, r.lifecycles, r.failed,
-			perfMS(r.lifecycle.p50), perfMS(r.lifecycle.p99), r.retries, float64(r.retries)/float64(max(r.writes, 1)), r.resent,
-			100*float64(r.emptyAcquire)/float64(max(r.acquires, 1)), perfMS(r.acquireWait/time.Duration(max(r.acquires, 1)))))
+		refused := r.writes.refused + r.fenceReads.refused
+		perWrite := float64(r.retries) / float64(max(r.writes.ok, 1))
+		waited := 100 * float64(r.emptyAcquire) / float64(max(r.acquires, 1))
+		meanAcquire := r.acquireWait / time.Duration(max(r.acquires, 1))
+		readsPerSecond := float64(r.windowReads) / r.window.Seconds()
+		row := fmt.Sprintf("%d\t%d\t%.1f\t%.0f\t%d\t%d\t%s\t%s\t%s\t%d\t%.2f\t%d\t%d\t%.0f%%\t%s",
+			r.goroutines, r.maxConns, r.writesPerSecond()/float64(lc.writes()), r.writesPerSecond(), r.lifecycles, r.failed,
+			perfMS(r.lifecycle.p50), perfMS(r.lifecycle.p99), perfMS(r.cleanup.p50), r.retries, perWrite, r.writes.resent, refused,
+			waited, perfMS(meanAcquire))
+		if mixed {
+			row += fmt.Sprintf("\t%d\t%.0f\t%s\t%s\t%s\t%s\t%s", r.readers, readsPerSecond, perfMS(r.read.p50), perfMS(r.read.p95),
+				perfMS(r.read.p99), perfMS(r.idle.p50), perfMS(r.idle.p95))
+		}
+		rows = append(rows, row)
+		perfLevelCSV.row(test, cfg.scale, dataset, r.goroutines, r.readers, r.maxConns, cfg.namespaces, r.window.Seconds(),
+			lc.fenceReads, lc.cleanup, lc.writes(), r.writesPerSecond(), r.writesPerSecond()/float64(lc.writes()), r.lifecycles,
+			r.failed, r.lifecycle.p50, r.lifecycle.p95, r.lifecycle.p99, r.cleanup.p50, r.cleanup.p99, r.writes.ok, r.writes.failed,
+			r.writes.resent, refused, r.fenceReads.ok, r.retries, perWrite, r.acquires, waited, meanAcquire, readsPerSecond,
+			r.reads.ok, r.reads.failed, r.read.p50, r.read.p95, r.read.p99, r.idle.p50, r.idle.p95, r.idle.p99)
 	}
-	t.Logf("concurrent Task lifecycles on %s (empty %t), %d namespaces, a window of %s a level, %s operation IDs; each"+
-		" lifecycle is %d writes (%d events, %d messages, %d usage observations)\n%s", d.schema, cfg.empty, cfg.namespaces,
-		cfg.duration, map[bool]string{false: "time-ordered", true: "random"}[cfg.randomOpIDs], mix.writes(), mix.events(),
-		mix.messages(), mix.usage(),
-		perfTable("goroutines\tmaxconns\tlifecycles/s\twrites/s\tlifecycles done\tfailed\tlifecycle p50 ms\tp99 ms\t"+
-			"provider retries\tper write\twrites sent again\tacquires that waited\tmean acquire ms", rows))
+	t.Logf("%s Task lifecycles on %s (%s dataset), %d namespaces, a window of %s a level, %s operation IDs; each lifecycle is"+
+		" %s\n%s", test, d.schema, dataset, cfg.namespaces, cfg.duration,
+		map[bool]string{false: "time-ordered", true: "random"}[cfg.randomOpIDs], lc.describe(), perfTable(header, rows))
 	if !cfg.empty && cfg.keep {
-		t.Logf("these lifecycles stay in the kept schema %s, in namespaces perf-live-%s-*: it grows with every run."+
-			" Drop it to seed it again, or run with ORKA_PERF_EMPTY=1 to leave it alone.", d.schema, perfRunID)
+		t.Logf("these lifecycles stay in the kept schema %s, in namespaces perf-live-%s-*, but for what their cleanup deletes:"+
+			" it grows with every run. Drop it to seed it again, or run with ORKA_PERF_EMPTY=1 to leave it alone.", d.schema, perfRunID)
 	}
 }
 
-// perfRunLevel runs one concurrency level on a Store of its own.
-func perfRunLevel(t *testing.T, cfg perfConfig, d *perfDataset, mix perfMix, goroutines int) perfLevelResult {
+// perfRunLevel runs one concurrency level on a Store of its own, with
+// readerCount dashboard readers on it when that is not zero.
+func perfRunLevel(
+	t *testing.T, cfg perfConfig, d *perfDataset, lc perfLifecycle, test string, goroutines, readerCount int,
+) perfLevelResult {
 	t.Helper()
-	level := fmt.Sprintf("c%d", goroutines)
+	level := fmt.Sprintf("%c%d", test[0], goroutines)
 	appName := fmt.Sprintf("orka-perf-%s-%s", perfRunID, level)
 	capture := perfNewCapture()
 	store, pool := perfOpenStore(t, d.dsn, d.schema, cfg.maxConns, appName, capture)
@@ -2400,13 +3349,25 @@ func perfRunLevel(t *testing.T, cfg perfConfig, d *perfDataset, mix perfMix, gor
 	for i := range namespaces {
 		namespaces[i] = fmt.Sprintf("perf-live-%s-%s-%02d", perfRunID, level, i)
 	}
+	ctx := t.Context()
+	// The readers read for the idle window before any Task starts, once
+	// every connection has made each read.
+	readers := &perfReaders{n: readerCount}
+	idleReads, loadReads := perfNewRecorder(), perfNewRecorder()
+	if readerCount > 0 {
+		readers.reads = perfLoadReads(t, cfg, d, store)
+		readers.warm(t, pool, cfg.warmup)
+		if cfg.idle > 0 {
+			idleReads = readers.run(ctx, time.Now().Add(cfg.idle))
+		}
+	}
 	before, retriesBefore := pool.Stat(), store.Retries()
 	sampler := perfSampleWaits(t, d, appName)
-	ctx := t.Context()
 	var (
 		mu         sync.Mutex
 		merged     = perfNewRecorder()
 		lifecycles []time.Duration
+		cleanups   []time.Duration
 		failed     int
 		firstErr   error
 		wg         sync.WaitGroup
@@ -2425,29 +3386,42 @@ func perfRunLevel(t *testing.T, cfg perfConfig, d *perfDataset, mix perfMix, gor
 		windowRetries, windowStat = store.Retries(), pool.Stat()
 		waits = sampler.report()
 	}()
+	// The readers stop when the window ends: they read under the full load
+	// and not while the last lifecycles finish.
+	readersDone := make(chan struct{})
+	go func() {
+		defer close(readersDone)
+		if readerCount > 0 {
+			loadReads = readers.run(ctx, deadline)
+		}
+	}()
 	for worker := range goroutines {
 		wg.Go(func() {
 			rec := perfNewRecorder()
 			rec.window = deadline
-			var durations []time.Duration
+			var runs, ends []time.Duration
 			var workerFailed int
 			var workerErr error
 			for i := 0; i == 0 || time.Now().Before(deadline); i++ {
 				task := perfLiveTask(level, namespaces[worker%len(namespaces)], worker, i)
-				taskStart := time.Now()
-				if err := w.runTask(ctx, rec, task, mix); err != nil {
+				run, cleanup, err := w.lifecycle(ctx, rec, task, lc)
+				if err != nil {
 					workerFailed++
 					if workerErr == nil {
 						workerErr = err
 					}
 					continue
 				}
-				durations = append(durations, time.Since(taskStart))
+				runs = append(runs, run)
+				if lc.cleanup {
+					ends = append(ends, cleanup)
+				}
 			}
 			mu.Lock()
 			defer mu.Unlock()
 			merged.merge(rec)
-			lifecycles = append(lifecycles, durations...)
+			lifecycles = append(lifecycles, runs...)
+			cleanups = append(cleanups, ends...)
 			failed += workerFailed
 			if firstErr == nil {
 				firstErr = workerErr
@@ -2456,46 +3430,84 @@ func perfRunLevel(t *testing.T, cfg perfConfig, d *perfDataset, mix perfMix, gor
 	}
 	wg.Wait()
 	<-windowDone
+	<-readersDone
 	elapsed := time.Since(start)
 
-	writes, failedWrites, resent := merged.calls()
 	result := perfLevelResult{
-		goroutines: goroutines, maxConns: int(cfg.maxConns), lifecycles: len(lifecycles), failed: failed, writes: writes,
-		windowWrites: merged.inWindow, failedWrites: failedWrites, resent: resent, window: cfg.duration,
-		lifecycle: perfSummarize(lifecycles), retries: store.Retries() - retriesBefore,
+		goroutines: goroutines, readers: readerCount, maxConns: int(cfg.maxConns), lifecycles: len(lifecycles), failed: failed,
+		window: cfg.duration, windowWrites: merged.inWindow, windowReads: loadReads.readsInWindow,
+		writes: merged.calls(perfWriteCall), fenceReads: merged.calls(perfReadCall), reads: loadReads.calls(perfReadCall),
+		lifecycle: perfSummarize(lifecycles), cleanup: perfSummarize(cleanups),
+		read: perfSummarize(loadReads.all(perfReadCall)), idle: perfSummarize(idleReads.all(perfReadCall)),
+		retries:      store.Retries() - retriesBefore,
 		acquires:     windowStat.AcquireCount() - before.AcquireCount(),
 		emptyAcquire: windowStat.EmptyAcquireCount() - before.EmptyAcquireCount(),
 		acquireWait:  windowStat.AcquireDuration() - before.AcquireDuration(),
 	}
-	writesPerSecond := float64(result.windowWrites) / cfg.duration.Seconds()
+	writes, fenceReads := result.writes, result.fenceReads
 	var b strings.Builder
-	fmt.Fprintf(&b, "%d goroutines, main pool of %d, %d namespaces, on %s: a window of %s, then %.1fs for the lifecycles"+
-		" in flight\n", goroutines, cfg.maxConns, cfg.namespaces, d.schema, cfg.duration, (elapsed - cfg.duration).Seconds())
-	fmt.Fprintf(&b, "throughput in the window: %.0f writes/s (%d committed), which is %.1f lifecycles/s at %d writes each\n",
-		writesPerSecond, result.windowWrites, writesPerSecond/float64(mix.writes()), mix.writes())
+	fmt.Fprintf(&b, "%d goroutines, %d dashboard readers, main pool of %d, %d namespaces, on %s: a window of %s, then %.1fs for"+
+		" the lifecycles in flight\n", goroutines, readerCount, cfg.maxConns, cfg.namespaces, d.schema, cfg.duration,
+		(elapsed - cfg.duration).Seconds())
+	fmt.Fprintf(&b, "each lifecycle is %s\n", lc.describe())
+	fmt.Fprintf(&b, "throughput in the window: %.0f writes/s (%d committed), which is %.1f lifecycles/s at %d writes each;"+
+		" %.0f fence reads/s beside them\n", result.writesPerSecond(), result.windowWrites,
+		result.writesPerSecond()/float64(lc.writes()), lc.writes(), float64(merged.readsInWindow)/cfg.duration.Seconds())
 	fmt.Fprintf(&b, "over the whole run: %d lifecycles completed, %d failed; %d writes committed, %d failed, %d sent again"+
-		" after the provider gave up on them as unavailable\n", result.lifecycles, failed, writes, failedWrites, resent)
-	fmt.Fprintf(&b, "lifecycle latency: p50 %s ms, p95 %s ms, p99 %s ms, max %s ms\n", perfMS(result.lifecycle.p50),
-		perfMS(result.lifecycle.p95), perfMS(result.lifecycle.p99), perfMS(result.lifecycle.max))
+		" after the provider gave up on them as unavailable; %d fence reads, %d failed\n", result.lifecycles, failed, writes.ok,
+		writes.failed, writes.resent, fenceReads.ok, fenceReads.failed)
+	fmt.Fprintf(&b, "refused by a cleanup in the namespace (ErrTaskDataCleanupChanged), each resolved again and repeated:"+
+		" %d writes and %d fence checks\n", writes.refused, fenceReads.refused)
+	fmt.Fprintf(&b, "lifecycle latency, to the Task's end: p50 %s ms, p95 %s ms, p99 %s ms, max %s ms; its cleanup after that:"+
+		" p50 %s ms, p99 %s ms\n", perfMS(result.lifecycle.p50), perfMS(result.lifecycle.p95), perfMS(result.lifecycle.p99),
+		perfMS(result.lifecycle.max), perfMS(result.cleanup.p50), perfMS(result.cleanup.p99))
 	fmt.Fprintf(&b, "Store.Retries(): %d transactions run again, %.2f per committed write (%d of them in the window)\n",
-		result.retries, float64(result.retries)/float64(max(writes, 1)), windowRetries-retriesBefore)
+		result.retries, float64(result.retries)/float64(max(writes.ok, 1)), windowRetries-retriesBefore)
 	fmt.Fprintf(&b, "pool.Stat() over the window: AcquireCount %d, EmptyAcquireCount %d (%.0f%% waited for a connection),"+
 		" AcquireDuration %s (mean %s ms), EmptyAcquireWaitTime %s, CanceledAcquireCount %d, TotalConns %d of MaxConns %d\n",
 		result.acquires, result.emptyAcquire, 100*float64(result.emptyAcquire)/float64(max(result.acquires, 1)),
 		result.acquireWait.Round(time.Millisecond), perfMS(result.acquireWait/time.Duration(max(result.acquires, 1))),
 		(windowStat.EmptyAcquireWaitTime() - before.EmptyAcquireWaitTime()).Round(time.Millisecond),
 		windowStat.CanceledAcquireCount()-before.CanceledAcquireCount(), windowStat.TotalConns(), windowStat.MaxConns())
-	fmt.Fprintf(&b, "write latency by method over the whole run, pool wait and retries included:\n%s", perfLatencyTable(merged))
+	fmt.Fprintf(&b, "latency by method over the whole run, pool wait and retries included:\n%s",
+		perfLatencyTable(merged, test, goroutines))
+	if readerCount > 0 {
+		b.WriteString(perfReadReport(cfg, result, readers.reads, idleReads, loadReads))
+	}
 	fmt.Fprintf(&b, "serialization failures and deadlocks, each answered by running the transaction again:\n%s",
 		capture.failureTables(12))
 	fmt.Fprintf(&b, "mean backends by state / wait event in the window, of %d (Lock waits with their statement):\n%s",
 		cfg.maxConns, waits)
-	if failedWrites > 0 {
-		fmt.Fprintf(&b, "failed writes:\n%s", perfErrorKinds(merged))
+	if writes.failed+fenceReads.failed > 0 {
+		fmt.Fprintf(&b, "failed calls:\n%s", perfErrorKinds(merged))
 	}
 	t.Log(b.String())
 	if result.lifecycles == 0 {
 		t.Errorf("no Task lifecycle completed; first error: %v", firstErr)
 	}
 	return result
+}
+
+// perfReadReport renders the dashboard reads of one mixed level: each
+// read's latency under the load next to its latency before it.
+func perfReadReport(cfg perfConfig, result perfLevelResult, reads []perfRead, idle, load *perfRecorder) string {
+	rows := make([]string, 0, len(reads))
+	for _, read := range reads {
+		under, quiet := perfSummarize(load.samples[read.name]), perfSummarize(idle.samples[read.name])
+		rows = append(rows, fmt.Sprintf("%s\t%d\t%d\t%s\t%s\t%s\t%s\t%d\t%s\t%s", read.name, under.n, load.failed[read.name],
+			perfMS(under.p50), perfMS(under.p95), perfMS(under.p99), perfMS(under.max), quiet.n, perfMS(quiet.p50), perfMS(quiet.p95)))
+		perfMixedReadCSV.row(cfg.scale, result.goroutines, result.readers, read.name, under.n, load.failed[read.name], under.p50,
+			under.p95, under.p99, under.max, quiet.n, quiet.p50, quiet.p95)
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "dashboard reads by %d readers on the same Store and pool, in the window: %.0f reads/s, %d read, %d failed\n",
+		result.readers, float64(result.windowReads)/result.window.Seconds(), result.reads.ok, result.reads.failed)
+	fmt.Fprintf(&b, "all reads together under the load: p50 %s ms, p95 %s ms, p99 %s ms, max %s ms; idle for %s before it:"+
+		" p50 %s ms, p95 %s ms, p99 %s ms (%d reads)\n", perfMS(result.read.p50), perfMS(result.read.p95), perfMS(result.read.p99),
+		perfMS(result.read.max), cfg.idle, perfMS(result.idle.p50), perfMS(result.idle.p95), perfMS(result.idle.p99), result.idle.n)
+	b.WriteString(perfTable("read\tunder load\tfailed\tp50 ms\tp95 ms\tp99 ms\tmax ms\tidle\tidle p50 ms\tidle p95 ms", rows))
+	if result.reads.failed > 0 {
+		fmt.Fprintf(&b, "failed reads:\n%s", perfErrorKinds(load))
+	}
+	return b.String()
 }
