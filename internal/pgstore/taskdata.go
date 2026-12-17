@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -32,22 +33,121 @@ func taskDataFenceFrom(ctx context.Context) (storagev1.TaskDataFence, bool) {
 	return storagev1.TaskDataFenceFrom(ctx)
 }
 
+// fencedWrites are the write methods whose body checks the Task data fence
+// its context carries, holding the guards, before any statement of its own.
+// A write operation of one of them sends that check with its own first
+// statements, in the same round trip, and the body's check answers from it;
+// see startWrite. A method left out still checks its fence, in a round trip
+// of its own.
+var fencedWrites = map[string]bool{
+	"AppendExecutionEvent":                 true,
+	"AppendExecutionEventIfAbsent":         true,
+	"AppendExecutionEventWithPlanIfAbsent": true,
+	"AppendExecutionEventsIfAbsent":        true,
+	"ConsumeMessages":                      true,
+	"SaveArtifact":                         true,
+	"SavePlan":                             true,
+	"SaveResult":                           true,
+	"SendMessage":                          true,
+}
+
+// heldFence is a Task data fence check that ran, holding the guards, with
+// the first statements of a write attempt: the fence it checked and what the
+// check refused it with, if anything.
+type heldFence struct {
+	fence   storagev1.TaskDataFence
+	refusal error
+}
+
+type heldFenceKey struct{}
+
+// withHeldFence returns ctx carrying held, for the check of the write's body
+// to answer from. A nil held leaves ctx as it is.
+func withHeldFence(ctx context.Context, held *heldFence) context.Context {
+	if held == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, heldFenceKey{}, held)
+}
+
 // checkContextFence checks the Task data fence ctx carries, if any, before
-// a fence-checking method's own reads and writes.
+// a fence-checking method's own reads and writes. A check that holds the
+// guards answers from the one that already ran in the transaction for the
+// same fence, if ctx carries it: the transaction's snapshot and the guards it
+// holds make a second check answer the same.
 func checkContextFence(ctx context.Context, tx pgx.Tx, mode guardMode) error {
 	fence, ok := taskDataFenceFrom(ctx)
 	if !ok {
 		return nil
+	}
+	if held, ok := ctx.Value(heldFenceKey{}).(*heldFence); ok && mode == lockGuards && reflect.DeepEqual(held.fence, fence) {
+		return held.refusal
 	}
 	return checkTaskDataFence(ctx, tx, fence, mode)
 }
 
 // checkTaskDataFence returns nil while fence is current and none of its Jobs
 // is revoked: ErrTaskDataCleanupChanged for a stale generation and
-// ErrTaskJobRevoked for a revoked Job.
+// ErrTaskJobRevoked for a revoked Job. Its statements go out in one round
+// trip.
 func checkTaskDataFence(ctx context.Context, tx pgx.Tx, fence storagev1.TaskDataFence, mode guardMode) error {
-	if err := validateTaskDataScope(fence.Namespace, fence.TaskName, false); err != nil {
+	batch := &pgx.Batch{}
+	check := queueFenceCheck(batch, fence, mode)
+	if batch.Len() == 0 {
+		return check.invalid
+	}
+	results := tx.SendBatch(ctx, batch)
+	refusal, err := check.read(results)
+	closeErr := results.Close()
+	switch {
+	case err != nil:
 		return err
+	case refusal != nil:
+		return refusal
+	default:
+		return closeErr
+	}
+}
+
+// fenceCheck is one Task data fence check whose statements are queued in a
+// batch.
+type fenceCheck struct {
+	fence storagev1.TaskDataFence
+	// invalid is what refuses a fence that names no namespace. Such a check
+	// queues no statement.
+	invalid error
+	// namespaces are the namespaces whose guard rows the check holds, in the
+	// order it takes them.
+	namespaces []string
+	// jobs is how many of the fence's Jobs have their revocations read: the
+	// Jobs before the first whose identity is incomplete.
+	jobs int
+}
+
+// Statements of a Task data fence check. The guard row of a namespace is
+// created at generation 0 when it is missing and then held FOR SHARE; a
+// guard row that changed after the transaction's snapshot fails the
+// transaction with a serialization failure. A Task without a registration
+// has its namespace's generation, so reclaiming and recreating a Task cannot
+// repeat an old generation.
+const (
+	createGuardStatement = `INSERT INTO task_data_namespaces (namespace) VALUES ($1) ON CONFLICT DO NOTHING`
+	holdGuardStatement   = `SELECT 1 FROM task_data_namespaces WHERE namespace = $1 FOR SHARE`
+	generationQuery      = `SELECT coalesce(
+		(SELECT generation FROM task_data_tasks WHERE namespace = $1 AND task_name = $2),
+		(SELECT generation FROM task_data_namespaces WHERE namespace = $1), 0)`
+	revocationQuery = `SELECT EXISTS (SELECT 1 FROM task_job_revocations
+		WHERE namespace = $1 AND task_uid = $2 AND job_uid = $3)`
+)
+
+// queueFenceCheck queues the statements of a check of fence in batch, in the
+// order the check runs them: with lockGuards the guard row of each namespace
+// of the fence and its Jobs, in name order; then the generation; then the
+// revocations of each Job. The check's read judges their results.
+func queueFenceCheck(batch *pgx.Batch, fence storagev1.TaskDataFence, mode guardMode) *fenceCheck {
+	check := &fenceCheck{fence: fence}
+	if check.invalid = validateTaskDataScope(fence.Namespace, fence.TaskName, false); check.invalid != nil {
+		return check
 	}
 	if mode == lockGuards {
 		namespaces := []string{fence.Namespace}
@@ -55,53 +155,66 @@ func checkTaskDataFence(ctx context.Context, tx pgx.Tx, fence storagev1.TaskData
 			namespaces = append(namespaces, job.Namespace)
 		}
 		slices.Sort(namespaces)
-		for _, namespace := range slices.Compact(namespaces) {
-			if err := lockTaskDataNamespace(ctx, tx, namespace); err != nil {
-				return err
-			}
+		check.namespaces = slices.Compact(namespaces)
+		for _, namespace := range check.namespaces {
+			batch.Queue(createGuardStatement, namespace)
+			batch.Queue(holdGuardStatement, namespace)
 		}
 	}
-	current, err := taskDataGeneration(ctx, tx, fence.Namespace, fence.TaskName)
-	if err != nil {
-		return err
-	}
-	if current != fence.Generation {
-		return storagev1.ErrTaskDataCleanupChanged
-	}
+	batch.Queue(generationQuery, fence.Namespace, fence.TaskName)
 	for _, identity := range fence.Jobs {
-		if err := checkTaskJobAuthority(ctx, tx, identity); err != nil {
-			return err
+		if validateTaskJobIdentity(identity) != nil {
+			break
 		}
+		batch.Queue(revocationQuery, identity.Namespace, identity.TaskUID, identity.JobUID)
+		check.jobs++
 	}
-	return nil
+	return check
 }
 
-// lockTaskDataNamespace holds the guard row of namespace FOR SHARE, creating
-// it at generation 0 first when it is missing. A guard row that changed
-// after the transaction's snapshot fails the transaction with a
-// serialization failure.
-func lockTaskDataNamespace(ctx context.Context, tx pgx.Tx, namespace string) error {
-	if _, err := tx.Exec(ctx, `INSERT INTO task_data_namespaces (namespace) VALUES ($1) ON CONFLICT DO NOTHING`,
-		namespace); err != nil {
-		return fmt.Errorf("create the task data guard of namespace %q: %w", namespace, err)
+// read judges the results of the check's statements, which are the next
+// results of results. refusal is what the check refuses the fence with: a
+// stale generation, a revoked Job or an incomplete Job identity. err is a
+// statement that failed.
+func (c *fenceCheck) read(results pgx.BatchResults) (refusal, err error) {
+	if c.invalid != nil {
+		return c.invalid, nil
 	}
-	if _, err := tx.Exec(ctx, `SELECT 1 FROM task_data_namespaces WHERE namespace = $1 FOR SHARE`, namespace); err != nil {
-		return fmt.Errorf("hold the task data guard of namespace %q: %w", namespace, err)
+	for _, namespace := range c.namespaces {
+		if _, err := results.Exec(); err != nil {
+			return nil, fmt.Errorf("create the task data guard of namespace %q: %w", namespace, err)
+		}
+		if _, err := results.Exec(); err != nil {
+			return nil, fmt.Errorf("hold the task data guard of namespace %q: %w", namespace, err)
+		}
 	}
-	return nil
+	var generation int64
+	if err := results.QueryRow().Scan(&generation); err != nil {
+		return nil, fmt.Errorf("read the task data generation: %w", err)
+	}
+	if generation != c.fence.Generation {
+		return storagev1.ErrTaskDataCleanupChanged, nil
+	}
+	for i, identity := range c.fence.Jobs {
+		if i == c.jobs {
+			return validateTaskJobIdentity(identity), nil
+		}
+		var revoked bool
+		if err := results.QueryRow().Scan(&revoked); err != nil {
+			return nil, fmt.Errorf("read task Job revocations: %w", err)
+		}
+		if revoked {
+			return storagev1.ErrTaskJobRevoked, nil
+		}
+	}
+	return nil, nil
 }
 
 // taskDataGeneration returns the cleanup generation of a Task, or of the
-// namespace for an empty taskName. A Task without a registration has its
-// namespace's generation, so reclaiming and recreating a Task cannot repeat
-// an old generation.
+// namespace for an empty taskName.
 func taskDataGeneration(ctx context.Context, tx pgx.Tx, namespace, taskName string) (int64, error) {
 	var generation int64
-	err := tx.QueryRow(ctx, `SELECT coalesce(
-		(SELECT generation FROM task_data_tasks WHERE namespace = $1 AND task_name = $2),
-		(SELECT generation FROM task_data_namespaces WHERE namespace = $1), 0)`,
-		namespace, taskName,
-	).Scan(&generation)
+	err := tx.QueryRow(ctx, generationQuery, namespace, taskName).Scan(&generation)
 	if err != nil {
 		return 0, fmt.Errorf("read the task data generation: %w", err)
 	}
@@ -329,9 +442,7 @@ func checkTaskJobAuthority(ctx context.Context, tx pgx.Tx, identity storagev1.Ta
 		return err
 	}
 	var revoked bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM task_job_revocations
-		WHERE namespace = $1 AND task_uid = $2 AND job_uid = $3)`,
-		identity.Namespace, identity.TaskUID, identity.JobUID).Scan(&revoked); err != nil {
+	if err := tx.QueryRow(ctx, revocationQuery, identity.Namespace, identity.TaskUID, identity.JobUID).Scan(&revoked); err != nil {
 		return fmt.Errorf("read task Job revocations: %w", err)
 	}
 	if revoked {
