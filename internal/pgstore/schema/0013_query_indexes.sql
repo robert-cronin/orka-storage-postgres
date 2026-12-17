@@ -1,6 +1,6 @@
 -- Indexes for statements whose filters and orders no earlier index carries:
 -- usage retention, the repository-monitor and security lists, and the
--- gateway's claim, poll and message lookup. No table changes.
+-- gateway's claim of its next event. No table changes.
 
 -- Usage retention deletes by age across every namespace, which the
 -- namespace-leading time indexes cannot serve.
