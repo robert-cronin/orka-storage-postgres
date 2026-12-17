@@ -3,6 +3,7 @@ package pgstore_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -276,11 +277,11 @@ func TestAReadsFirstStatementThatCannotBePreparedFailsAsItDidAlone(t *testing.T)
 	require.NoError(t, pgstore.ReadForTest(t.Context(), store, firstStatements["QueryRow"]))
 }
 
-// An interactive read that no write waits for takes its connection from the
-// read pool, so it never waits behind the writes for one, nor they behind
-// it. The Task data fence reads that precede each fenced write stay on the
-// main pool with the writes, as do bulk reads, and control reads keep the
-// control pool. Without a read pool every read that is not a control read
+// A read that no write waits for takes its connection from the read pool, so
+// it never waits behind the writes for one, nor they behind it. The Task data
+// fence reads that precede each fenced write stay on the main pool with the
+// writes, as do the bulk reads other than GetResult, and control reads keep
+// the control pool. Without a read pool every read that is not a control read
 // takes its connection from the main pool.
 func TestEachReadTakesItsConnectionFromItsPool(t *testing.T) {
 	dsn := pgtest.DSN(t)
@@ -342,13 +343,25 @@ func TestEachReadTakesItsConnectionFromItsPool(t *testing.T) {
 				return err
 			}
 		},
+		"GetArtifact": func(store *pgstore.Store) func() error {
+			return func() error {
+				none := storagev1.ArtifactKey{
+					Owner:    storagev1.ArtifactOwner{Namespace: namespace, TaskName: taskName, TaskUID: "uid"},
+					Filename: "none",
+				}
+				if _, _, err := store.GetArtifact(ctx, none); !errors.Is(err, storagev1.ErrNotFound) {
+					return fmt.Errorf("read an artifact no one saved: %w", err)
+				}
+				return nil
+			}
+		},
 		"HealthCheck": func(store *pgstore.Store) func() error {
 			return func() error { return store.HealthCheck(ctx) }
 		},
 	}
 	for method, pool := range map[string]string{
 		"ListSessionsPage": "read", "ListExecutionEvents": "read", "ResolveTaskDataFence": "main", "CheckTaskDataFence": "main",
-		"GetResult": "main", "HealthCheck": "control",
+		"GetResult": "read", "GetArtifact": "main", "HealthCheck": "control",
 	} {
 		require.Equal(t, []string{pool}, served(t, pools, calls[method](store)), method)
 	}
@@ -356,7 +369,9 @@ func TestEachReadTakesItsConnectionFromItsPool(t *testing.T) {
 	delete(pools, "read")
 	shared, err := pgstore.New(pgstore.Config{Main: pools["main"], Control: pools["control"]})
 	require.NoError(t, err)
-	for method, pool := range map[string]string{"ListSessionsPage": "main", "CheckTaskDataFence": "main", "HealthCheck": "control"} {
+	for method, pool := range map[string]string{
+		"ListSessionsPage": "main", "GetResult": "main", "CheckTaskDataFence": "main", "HealthCheck": "control",
+	} {
 		require.Equal(t, []string{pool}, served(t, pools, calls[method](shared)), "%s without a read pool", method)
 	}
 }

@@ -24,9 +24,12 @@ var writePathReads = map[string]bool{
 // readPool returns the pool that serves the read method. A call-class
 // control method has the control pool. An interactive read that is not one
 // of writePathReads has the read pool: the lists, searches, reports and
-// lookups a dashboard and the controller make. The main pool has the rest:
-// the reads on the path of each write, and the bulk and background reads,
-// which may hold a connection for megabytes or minutes.
+// lookups a dashboard and the controller make. So has GetResult, which the
+// catalog calls bulk for the size a result may have: a dashboard shows
+// results, most are small, and a Task's is read a few times, not once for
+// each of its writes. The main pool has the rest: the reads on the path of
+// each write, and the other bulk and the background reads, which may hold a
+// connection for megabytes or minutes.
 func (s *Store) readPool(method string) *pgxpool.Pool {
 	info, ok := storagev1.LookupMethod(method)
 	switch {
@@ -34,7 +37,7 @@ func (s *Store) readPool(method string) *pgxpool.Pool {
 		return s.main
 	case info.Class == storagev1.CallControl:
 		return s.control
-	case info.Class == storagev1.CallInteractive && !writePathReads[method]:
+	case info.Class == storagev1.CallInteractive && !writePathReads[method], method == "GetResult":
 		return s.reads
 	}
 	return s.main

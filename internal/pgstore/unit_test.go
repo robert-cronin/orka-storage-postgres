@@ -207,9 +207,9 @@ func TestCommitErrorsThatMayHaveCommittedAreUnknown(t *testing.T) {
 }
 
 // Every read method of the catalog has one pool: control calls the control
-// pool, interactive reads the read pool, and the main pool the rest, which
-// are the reads Orka makes before each fenced write and the bulk and
-// background reads.
+// pool, interactive reads and GetResult the read pool, and the main pool the
+// rest, which are the reads Orka makes before each fenced write and the other
+// bulk and the background reads.
 func TestEveryReadMethodHasItsPool(t *testing.T) {
 	main, reads, control := new(pgxpool.Pool), new(pgxpool.Pool), new(pgxpool.Pool)
 	store, err := New(Config{Main: main, Read: reads, Control: control})
@@ -229,7 +229,7 @@ func TestEveryReadMethodHasItsPool(t *testing.T) {
 		switch {
 		case info.Class == storagev1.CallControl:
 			want = control
-		case info.Class == storagev1.CallInteractive && !writePathReads[method]:
+		case info.Class == storagev1.CallInteractive && !writePathReads[method], method == "GetResult":
 			want = reads
 			onReadPool++
 		}
@@ -237,9 +237,9 @@ func TestEveryReadMethodHasItsPool(t *testing.T) {
 	}
 	require.Positive(t, onReadPool)
 	for method, want := range map[string]*pgxpool.Pool{
-		"ListSessionsPage": reads, "LoadUsage": reads, "ListFindings": reads, "SearchTranscript": reads,
+		"ListSessionsPage": reads, "LoadUsage": reads, "ListFindings": reads, "SearchTranscript": reads, "GetResult": reads,
 		"ResolveTaskDataFence": main, "CheckTaskDataFence": main, "CheckTaskJobAuthority": main,
-		"GetResult": main, "ExportRecords": main, "Describe": control, "not a method": main,
+		"GetArtifact": main, "ExportRecords": main, "Describe": control, "not a method": main,
 	} {
 		require.Same(t, want, store.readPool(method), method)
 	}
