@@ -36,6 +36,12 @@ type commitError struct{ err error }
 func (e commitError) Error() string { return e.err.Error() }
 func (e commitError) Unwrap() error { return e.err }
 
+// errRunAgain is what a transaction's function returns to have its
+// transaction rolled back and to run again at once in a new one, because it
+// must take another path through the same work. It is not a conflict: inTx
+// counts no retry for it and does not wait, and it answers it once a call.
+var errRunAgain = errors.New("pgstore: run the transaction again")
+
 // inTx runs fn in one SERIALIZABLE transaction on pool and commits it. A
 // serialization failure or deadlock anywhere, including a COMMIT the server
 // refused, means nothing committed, so fn runs again in a new transaction,
@@ -49,10 +55,16 @@ func (s *Store) inTx(ctx context.Context, pool *pgxpool.Pool, mode txMode, fn fu
 		options.AccessMode = pgx.ReadOnly
 	}
 	delay := firstRetryDelay
+	ranAgain := false
 	for attempt := 1; ; attempt++ {
 		err := attemptTx(ctx, pool, options, fn)
 		if err == nil {
 			return nil
+		}
+		if errors.Is(err, errRunAgain) && !ranAgain {
+			ranAgain = true
+			attempt--
+			continue
 		}
 		if commitErr, ok := errors.AsType[commitError](err); ok && mode == readWrite && !commitRefused(commitErr.err) {
 			return classifyCommit(ctx, commitErr.err)
