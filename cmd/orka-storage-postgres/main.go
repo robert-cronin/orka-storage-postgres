@@ -63,12 +63,12 @@ const (
 	// each connection of the main pool: 128 for the default pool, which is
 	// adapterkit's own default.
 	interactiveCallsPerConn = 8
-	// connsPerBackgroundCall is how many connections the main pool has for
-	// each background call admitted. Background calls are maintenance,
-	// import and export, which may hold a connection for minutes and are on
-	// no Task's path, so they get a quarter of the pool.
-	connsPerBackgroundCall = 4
-	minBackgroundCalls     = 2
+	// Bulk calls are admitted for the whole main pool, as adapterkit's own
+	// default does for the default pool: SaveResult, GetResult and sealed
+	// turn finalizations are on every Task's path, and Orka does not retry a
+	// refused read, so a lower limit would refuse them under load.
+	// Background calls are on no Task's path and get one eighth of the pool.
+	backgroundCallEighths = 1
 	// maxPoolConns bounds either pool's size.
 	maxPoolConns = 1 << 16
 )
@@ -155,7 +155,7 @@ func parseOptions(args []string, output io.Writer) (command string, opts options
 	flags.IntVar(&opts.maxBulkCalls, "max-bulk-calls", 0,
 		"bulk calls served at once: results, artifacts and sealed records (default --max-conns)")
 	flags.IntVar(&opts.maxBackgroundCalls, "max-background-calls", 0,
-		"background calls served at once: maintenance, import and export (default --max-conns / 4, at least 2)")
+		"background calls served at once: maintenance, import and export (default 1/8 of --max-conns)")
 	flags.DurationVar(&opts.receiptPruneInterval, "receipt-prune-interval", defaultReceiptPruneInterval,
 		"how often the adapter prunes expired operation receipts; 0 turns pruning off")
 	flags.IntVar(&opts.receiptPruneBatch, "receipt-prune-batch", defaultReceiptPruneBatch,
@@ -209,11 +209,13 @@ func parseOptions(args []string, output io.Writer) (command string, opts options
 	if opts.maxInteractiveCalls == 0 {
 		opts.maxInteractiveCalls = interactiveCallsPerConn * opts.maxConns
 	}
+	// A limit of zero would reach adapterkit as unset, and it would put its
+	// own default of 16 in its place.
 	if opts.maxBulkCalls == 0 {
 		opts.maxBulkCalls = opts.maxConns
 	}
 	if opts.maxBackgroundCalls == 0 {
-		opts.maxBackgroundCalls = max(minBackgroundCalls, opts.maxConns/connsPerBackgroundCall)
+		opts.maxBackgroundCalls = max(1, opts.maxConns*backgroundCallEighths/8)
 	}
 	switch storagev1.DurabilityClass(opts.durability) {
 	case storagev1.DurabilityLocalFsync, storagev1.DurabilitySynchronousReplicated, storagev1.DurabilityLocalBuffered:

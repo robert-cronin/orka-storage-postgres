@@ -384,7 +384,7 @@ more than one replica.
 
 **Admission.** adapterkit admits a bounded number of calls of each class and
 refuses the next as overloaded. The limits follow the main pool: 8 times its
-size for interactive calls, its size for bulk calls and a quarter of it for
+size for interactive calls, its size for bulk calls and one eighth of it for
 background calls, each settable by flag. An admitted call that finds every
 connection in use waits for one. The adapter checks readiness every 2
 seconds, under the 5 seconds a description of the dataset stays good for

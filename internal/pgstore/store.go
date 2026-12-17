@@ -272,8 +272,8 @@ func collectDatasetTables(rows pgx.Rows) ([]string, error) {
 // stops at the first table that holds a row, and scanning a table takes a
 // predicate lock on the whole of it, which conflicts with every concurrent
 // write to that table. Describe runs every few seconds, so its lock belongs
-// on a table only an epoch advance writes, not on whichever busy table sorts
-// first.
+// on a table only an epoch advance or mirror sync writes, not on whichever
+// busy table sorts first.
 var checkedFirst = []string{"controller_epochs"}
 
 // checkOrder returns tables with those of checkedFirst in front, otherwise

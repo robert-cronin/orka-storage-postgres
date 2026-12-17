@@ -36,8 +36,8 @@ func siReadLockedTables(ctx context.Context, t *testing.T, tx pgx.Tx) []string {
 // Describe checks every few seconds whether the dataset holds a record, and
 // the scan that finds one locks its whole table against concurrent writes
 // for the transaction's serialization checks. In a dataset in use that scan
-// reads the controller epochs, which only an advance writes, and no table
-// that sorts before them, however busy.
+// reads the controller epochs, which only an advance or a mirror sync
+// writes, and no table that sorts before them, however busy.
 func TestTheRecordCheckLocksOnlyTheControllerEpochsOfADatasetInUse(t *testing.T) {
 	store := newDataset(t)
 	ctx := t.Context()
