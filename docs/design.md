@@ -286,8 +286,15 @@ SQLite engine, while its write holds the Session row.
 
 **Bounded reads.** Message batches stop at `MaxMessageBatch` messages or
 before `MaxMessageBatchBytes`, using a running sum ordered by message ID.
-Paged lists use keyset cursors over the contract's sort keys; offset cursors
-SQLite still uses are ported as offsets until Orka changes them.
+Paged lists use keyset cursors over the contract's sort keys. That includes
+the lists the SQLite engine pages by row offset: the repository monitor
+lists, scan runs, review slices, findings and dropped findings. Their cursor
+is an opaque string in the contract, so the adapter issues its own: the sort
+key of the page's last record. An index in the list's order seeks to that
+key, so a deep page does not read the pages before it. The adapter refuses
+any cursor it did not issue, a SQLite offset among them, with
+`ErrValidation`, so a cursor does not carry over from one engine to the
+other.
 
 ## 6. Provider clock, incarnation and durability
 
