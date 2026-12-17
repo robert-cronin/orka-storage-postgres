@@ -49,7 +49,8 @@ func TestUsageAccountingOrderFollowsCommitOrder(t *testing.T) {
 	recordUsage(t, store, epoch, usageObservation("probe"))
 
 	// Another session holds an uncommitted row with the next sequence, so
-	// the first recording stops at its insert after it has taken it.
+	// the first recording stops at its insert after it has taken it in the
+	// same statement.
 	tx, err := datasetConn(t, store).Begin(t.Context())
 	require.NoError(t, err)
 	_, err = tx.Exec(t.Context(), `INSERT INTO usage_observations (namespace, id, recorded_seq, namespace_uid, task_uid,
@@ -62,7 +63,7 @@ func TestUsageAccountingOrderFollowsCommitOrder(t *testing.T) {
 	waitForLockWaiter(t, store, "INSERT INTO usage_observations ")
 	secondCtx := writeContext(t, store, epoch, "RecordUsage")
 	second := inBackground(func() error { return store.RecordUsage(secondCtx, usageObservation("second")) })
-	waitUntilBlockedOrDone(t, store, "INSERT INTO usage_observation_seqs", func() bool { return len(second) > 0 })
+	waitUntilWaitingOrDone(t, store, "INSERT INTO usage_observation_seqs", 2, func() bool { return len(second) > 0 })
 	overtook := len(second) > 0
 
 	require.NoError(t, tx.Rollback(t.Context()))
