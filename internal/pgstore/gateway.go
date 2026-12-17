@@ -906,8 +906,9 @@ func gatewayEventListing(filter storagev1.GatewayEventFilter) (*gatewayQuery, er
 		if err != nil {
 			return nil, err
 		}
-		at := q.arg(before)
-		q.sql.WriteString(` AND (created_at < ` + at + ` OR (created_at = ` + at + ` AND id < ` + q.arg(filter.BeforeID) + `))`)
+		// A row comparison bounds the scan of an index in this order, as two
+		// conditions joined by OR do not.
+		q.sql.WriteString(` AND (created_at, id) < (` + q.arg(before) + `, ` + q.arg(filter.BeforeID) + `)`)
 	}
 	for _, bound := range []struct {
 		column string
