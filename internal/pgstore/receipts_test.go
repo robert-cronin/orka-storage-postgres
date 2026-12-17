@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/orka-agents/orka-storage-postgres/internal/pgstore"
+	"github.com/orka-agents/orka-storage-postgres/internal/pgtest"
 )
 
 const receiptRead = "FROM operation_receipts WHERE operation_id"
@@ -183,4 +184,90 @@ func TestAnAbortedOperationIsRefusedWhereItsWriteWouldCommit(t *testing.T) {
 	require.Equal(t, retries, store.Retries())
 	_, err = store.GetSession(t.Context(), namespace, "aborted")
 	require.ErrorIs(t, err, storagev1.ErrNotFound, "the aborted operation created nothing")
+}
+
+// A write sends the statements of its commit-time checks with its BEGIN, in
+// one round trip, and a fenced write its Task data fence check with them.
+// Its receipt and its COMMIT follow its own statements.
+func TestAWriteSendsItsChecksInOneRoundTrip(t *testing.T) {
+	log := &sendLog{}
+	store := newDataset(t, log.trace)
+	epoch := advance(t, store)
+	taskData := registeredTask(t, store, epoch)
+	taskData.Jobs = []storagev1.TaskJobIdentity{{Namespace: namespace, TaskUID: "uid-1", JobUID: "job-1"}}
+	plan := &storagev1.PlanState{Iteration: 1, Summary: "plan"}
+	const first, statements, receipt, commit = 0, 1, 2, 3
+
+	t.Run("a write", func(t *testing.T) {
+		ctx := writeContext(t, store, epoch, "SavePlan")
+		log.take()
+		require.NoError(t, store.SavePlan(ctx, namespace, taskName, plan))
+		sends := log.take()
+		require.Len(t, sends, 4, "the checks, the plan, the receipt and the COMMIT: %q", sends)
+		require.Len(t, sends[first], 3, "the BEGIN, the dataset row and the controller epoch: %q", sends[first])
+		require.Equal(t, beginReadWrite, sends[first][0])
+		require.Contains(t, sends[first][1], "FROM dataset FOR SHARE")
+		require.Contains(t, sends[first][2], "FROM controller_epochs")
+		require.Contains(t, sends[statements][0], "INSERT INTO plan_states")
+		require.Contains(t, sends[receipt][0], "INSERT INTO operation_receipts")
+		require.Equal(t, []string{"commit"}, sends[commit])
+	})
+
+	t.Run("a fenced write", func(t *testing.T) {
+		ctx := storagev1.WithTaskDataFence(writeContext(t, store, epoch, "SavePlan"), taskData)
+		log.take()
+		require.NoError(t, store.SavePlan(ctx, namespace, taskName, plan))
+		sends := log.take()
+		require.Len(t, sends, 4, "the checks, the plan, the receipt and the COMMIT: %q", sends)
+		require.Len(t, sends[first], 7, "and the guard row made and held, the generation and the Job's revocations: %q", sends[first])
+		require.Contains(t, sends[first][3], "INSERT INTO task_data_namespaces")
+		require.Contains(t, sends[first][4], "FROM task_data_namespaces WHERE namespace = $1 FOR SHARE")
+		require.Contains(t, sends[first][5], "FROM task_data_tasks")
+		require.Contains(t, sends[first][6], "FROM task_job_revocations")
+	})
+
+	t.Run("a fenced write its fence refuses", func(t *testing.T) {
+		stale := taskData
+		stale.Generation++
+		ctx := storagev1.WithTaskDataFence(writeContext(t, store, epoch, "SavePlan"), stale)
+		log.take()
+		require.ErrorIs(t, store.SavePlan(ctx, namespace, taskName, plan), storagev1.ErrTaskDataCleanupChanged)
+		sends := log.take()
+		require.Len(t, sends, 3, "the checks, the receipt read and the ROLLBACK: %q", sends)
+		require.Contains(t, sends[1][0], receiptRead)
+		require.Equal(t, []string{"rollback"}, sends[2])
+	})
+
+	t.Run("a fenced read", func(t *testing.T) {
+		log.take()
+		require.NoError(t, store.CheckTaskDataFence(t.Context(), taskData))
+		for _, send := range log.take() {
+			if strings.Contains(strings.Join(send, "\n"), "FROM task_data_tasks") {
+				require.Contains(t, send[len(send)-1], "FROM task_job_revocations", "the generation and the revocations go out together")
+				return
+			}
+		}
+		t.Fatal("the check read no generation")
+	})
+}
+
+// A write to a dataset of an earlier schema version is refused by the
+// dataset row, as incompatible, although the statements that go out with
+// the row cannot run there: version 1 has no Task data tables.
+func TestAWriteToADatasetOfAnEarlierVersionIsRefusedByItsRow(t *testing.T) {
+	dsn := pgtest.DSN(t)
+	schema := pgtest.NewSchema(t, dsn)
+	require.NoError(t, pgstore.MigrateToVersionForTest(t.Context(), pgtest.Conn(t, dsn), schema, 1))
+	store := openStore(t, datasetLocation{dsn: dsn, schema: schema})
+	epoch := storagev1.ControllerEpochFence{Name: storagev1.DefaultControllerEpochName, Epoch: 1, HolderID: "holder-a"}
+	taskData := storagev1.TaskDataFence{Namespace: namespace, TaskName: taskName}
+	plan := &storagev1.PlanState{Iteration: 1, Summary: "plan"}
+
+	err := store.SavePlan(storagev1.WithTaskDataFence(writeContext(t, store, epoch, "SavePlan"), taskData), namespace, taskName, plan)
+	require.ErrorIs(t, err, storagev1.ErrIncompatible)
+	require.ErrorContains(t, err, "the dataset has schema version 1")
+	err = store.SavePlan(writeContext(t, store, epoch, "SavePlan"), namespace, taskName, plan)
+	require.ErrorIs(t, err, storagev1.ErrIncompatible)
+	require.ErrorContains(t, err, "the dataset has schema version 1")
+	require.ErrorIs(t, store.CheckTaskDataFence(t.Context(), taskData), storagev1.ErrIncompatible)
 }
