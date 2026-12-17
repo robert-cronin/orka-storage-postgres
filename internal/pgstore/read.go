@@ -20,18 +20,24 @@ func (s *Store) poolFor(method string) *pgxpool.Pool {
 }
 
 // read runs fn as the read method in one read-only transaction, after
-// checking that the adapter can serve the dataset.
+// checking that the adapter can serve the dataset. The dataset row is read
+// in the round trip of fn's first statement and judged before fn sees that
+// statement's results.
 func (s *Store) read(ctx context.Context, method string, fn func(context.Context, pgx.Tx) error) error {
-	return s.inTx(ctx, s.poolFor(method), readOnly, func(ctx context.Context, tx pgx.Tx) error {
-		record, err := readDataset(ctx, tx)
+	return s.inTxLed(ctx, s.poolFor(method), readOnly, servedDataset, fn)
+}
+
+// servedDataset is the lead of a read: the dataset row, which must be one
+// the adapter can serve.
+var servedDataset = &txLead{
+	sql: datasetQuery(lockNone),
+	check: func(row pgx.Row) error {
+		record, err := scanDataset(row)
 		if err != nil {
 			return err
 		}
-		if err := record.requireCompatible(); err != nil {
-			return err
-		}
-		return fn(ctx, tx)
-	})
+		return record.requireCompatible()
+	},
 }
 
 // writeStamp is the order stamp of a whole-object replacement, such as
