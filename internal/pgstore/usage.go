@@ -350,64 +350,122 @@ func (s *Store) RecordUsage(ctx context.Context, observation storagev1.UsageObse
 	return err
 }
 
-// recordUsageObservation records an observation in tx. Recording one again
-// unchanged is a no-op; reusing its ID for a different observation is a
-// conflict. A new observation takes the next accounting sequence of its
-// namespace last, so the namespace's counter row is held only from there to
-// the commit, and observations with equal times keep their commit order.
+// recordUsageObservation records an observation in tx, as RecordUsage does.
 func recordUsageObservation(ctx context.Context, tx pgx.Tx, observation storagev1.UsageObservation) error {
-	if err := storagev1.ValidateUsageObservation(observation); err != nil {
+	recording, err := prepareUsageObservation(ctx, tx, observation, false)
+	if err != nil || recording == nil {
 		return err
 	}
-	if observation.TaskUID != "" {
-		var namespaceUID string
-		err := tx.QueryRow(ctx, `SELECT namespace_uid FROM usage_tasks WHERE namespace = $1 AND task_uid = $2`,
-			observation.Namespace, observation.TaskUID).Scan(&namespaceUID)
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			return fmt.Errorf("read usage task namespace identity: %w", err)
+	if _, err := tx.Exec(ctx, usageRecordingStatement, recording.arguments()...); err != nil {
+		return fmt.Errorf("record usage observation: %w", err)
+	}
+	return nil
+}
+
+// usageRecording is a new observation that passed every check, ready to be
+// stored by usageRecordingStatement.
+type usageRecording struct {
+	observation storagev1.UsageObservation
+	observedAt  string
+	data        []byte
+}
+
+// usageRecordingStatement stores a new observation with the next accounting
+// sequence of its namespace. It takes the sequence and inserts the
+// observation in one statement, so the namespace's counter row is locked
+// only from there to the commit, and a counter never advances without its
+// observation. Sequences therefore have no gaps and follow the order
+// observations commit, which is the order observations with equal times are
+// read in.
+const usageRecordingStatement = `WITH assigned AS (
+		INSERT INTO usage_observation_seqs AS s (namespace, last_seq) VALUES ($1, 1)
+		ON CONFLICT (namespace) DO UPDATE SET last_seq = s.last_seq + 1 RETURNING last_seq
+	)
+	INSERT INTO usage_observations (namespace, id, recorded_seq, namespace_uid, task_uid,
+		counter_id, model, observed_at, data)
+	SELECT $1, $2, assigned.last_seq, $3, $4, $5, $6, $7, $8 FROM assigned`
+
+func (r *usageRecording) arguments() []any {
+	return []any{r.observation.Namespace, r.observation.ID, r.observation.NamespaceUID, r.observation.TaskUID,
+		r.observation.CounterID, r.observation.Model, r.observedAt, string(r.data)}
+}
+
+// prepareUsageObservation checks an observation and reads what decides its
+// recording: the namespace identity of its Task and the observation already
+// stored under its ID, in one statement. It returns the recording to store,
+// or nil for an observation already recorded unchanged; reusing an ID for a
+// different observation is a conflict. With keepFirstObservedAt, a retried
+// report keeps the observation time already recorded under its ID, as in the
+// SQLite engine, and is checked with that time.
+//
+// The caller stores the recording last in its transaction, with
+// usageRecordingStatement.
+func prepareUsageObservation(
+	ctx context.Context, tx pgx.Tx, observation storagev1.UsageObservation, keepFirstObservedAt bool,
+) (*usageRecording, error) {
+	var taskNamespaceUID, storedData *string
+	read := func() error {
+		if err := tx.QueryRow(ctx, `SELECT
+				(SELECT namespace_uid FROM usage_tasks WHERE namespace = $1 AND task_uid = $2 AND $2 <> ''),
+				(SELECT data FROM usage_observations WHERE namespace = $1 AND id = $3)`,
+			observation.Namespace, observation.TaskUID, observation.ID).Scan(&taskNamespaceUID, &storedData); err != nil {
+			return fmt.Errorf("read usage record: %w", err)
 		}
-		if err == nil {
-			if observation.NamespaceUID != "" && observation.NamespaceUID != namespaceUID {
-				return storagev1.ConflictErrorf("usage observation namespace identity differs from Task")
-			}
-			observation.NamespaceUID = namespaceUID
+		return nil
+	}
+	var stored storagev1.UsageObservation
+	decodeStored := func() error {
+		if storedData == nil {
+			return nil
 		}
+		return decodeUsageRecord(*storedData, &stored)
+	}
+	if keepFirstObservedAt {
+		if err := read(); err != nil {
+			return nil, err
+		}
+		if err := decodeStored(); err != nil {
+			return nil, err
+		}
+		if storedData != nil {
+			observation.ObservedAt = stored.ObservedAt
+		}
+	}
+	if err := storagev1.ValidateUsageObservation(observation); err != nil {
+		return nil, err
+	}
+	if !keepFirstObservedAt {
+		if err := read(); err != nil {
+			return nil, err
+		}
+	}
+	if observation.TaskUID != "" && taskNamespaceUID != nil {
+		if observation.NamespaceUID != "" && observation.NamespaceUID != *taskNamespaceUID {
+			return nil, storagev1.ConflictErrorf("usage observation namespace identity differs from Task")
+		}
+		observation.NamespaceUID = *taskNamespaceUID
 	}
 	observation.ObservedAt = observation.ObservedAt.UTC()
 	observedAt, err := encodeTime(observation.ObservedAt)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	data, err := marshalUsageRecord("usage observation", observation)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	existing, found, err := readUsageRecord[storagev1.UsageObservation](ctx, tx,
-		`SELECT data FROM usage_observations WHERE namespace = $1 AND id = $2`, observation.Namespace, observation.ID)
-	if err != nil {
-		return err
-	}
-	if found {
-		if !reflect.DeepEqual(existing, observation) {
-			return storagev1.ConflictErrorf("usage observation identity was reused")
+	if !keepFirstObservedAt {
+		if err := decodeStored(); err != nil {
+			return nil, err
 		}
-		return nil
 	}
-	var seq int64
-	if err := tx.QueryRow(ctx, `INSERT INTO usage_observation_seqs AS s (namespace, last_seq) VALUES ($1, 1)
-		ON CONFLICT (namespace) DO UPDATE SET last_seq = s.last_seq + 1 RETURNING last_seq`,
-		observation.Namespace).Scan(&seq); err != nil {
-		return fmt.Errorf("assign a usage accounting sequence: %w", err)
+	if storedData != nil {
+		if !reflect.DeepEqual(stored, observation) {
+			return nil, storagev1.ConflictErrorf("usage observation identity was reused")
+		}
+		return nil, nil
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO usage_observations (namespace, id, recorded_seq, namespace_uid, task_uid,
-			counter_id, model, observed_at, data)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-		observation.Namespace, observation.ID, seq, observation.NamespaceUID, observation.TaskUID, observation.CounterID,
-		observation.Model, observedAt, string(data),
-	); err != nil {
-		return fmt.Errorf("record usage observation: %w", err)
-	}
-	return nil
+	return &usageRecording{observation: observation, observedAt: observedAt, data: data}, nil
 }
 
 // LinkUsagePullRequest implements storagev1.UsageStore. A link is written

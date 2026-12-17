@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"testing"
+	"time"
 
 	storagev1 "github.com/orka-agents/orka/pkg/storage/v1"
 	"github.com/stretchr/testify/require"
@@ -49,6 +50,28 @@ func appendInBackground(
 	return &appended, done
 }
 
+// waitUntilWaitingOrDone waits until as many sessions as waiters wait for a
+// lock while running a statement that contains fragment, or done reports
+// that the operation the test watches has finished without waiting. A write
+// that takes a sequence and inserts its row in one statement waits with the
+// same statement as the write it waits for, so a test that wants to see the
+// second of them wait counts two.
+func waitUntilWaitingOrDone(t *testing.T, store *pgstore.Store, fragment string, waiters int, done func() bool) {
+	t.Helper()
+	location, _ := locations.Load(store)
+	conn := pgtest.Conn(t, location.(datasetLocation).dsn)
+	require.Eventually(t, func() bool {
+		if done() {
+			return true
+		}
+		var waiting int
+		err := conn.QueryRow(t.Context(), `SELECT count(*) FROM pg_stat_activity
+			WHERE wait_event_type = 'Lock' AND datname = current_database() AND position($1 in query) > 0`,
+			fragment).Scan(&waiting)
+		return err == nil && waiting >= waiters
+	}, 10*time.Second, 10*time.Millisecond, "%d sessions waiting on %q", waiters, fragment)
+}
+
 // An append waits for an earlier append that holds the next sequence of its
 // stream, or of its Session, so both sequences follow the order events
 // commit, and a reader paging by either never sees an event below one it has
@@ -67,7 +90,7 @@ func TestExecutionEventSequencesFollowCommitOrder(t *testing.T) {
 
 			// Another session holds an uncommitted row with the stream's
 			// next sequence, so the first append stops at its insert after
-			// it has taken both sequences.
+			// it has taken both sequences in the same statement.
 			tx, err := datasetConn(t, store).Begin(t.Context())
 			require.NoError(t, err)
 			_, err = tx.Exec(t.Context(), `INSERT INTO execution_events (namespace, stream_type, stream_id, seq, id, type,
@@ -79,7 +102,7 @@ func TestExecutionEventSequencesFollowCommitOrder(t *testing.T) {
 			first, firstDone := appendInBackground(t, store, epoch, executionEvent("stream-a", "session-1"))
 			waitForLockWaiter(t, store, "INSERT INTO execution_events")
 			second, secondDone := appendInBackground(t, store, epoch, executionEvent(tc.secondStream, "session-1"))
-			waitUntilBlockedOrDone(t, store, "INSERT INTO "+tc.counter, func() bool { return len(secondDone) > 0 })
+			waitUntilWaitingOrDone(t, store, "INSERT INTO "+tc.counter, 2, func() bool { return len(secondDone) > 0 })
 			overtook := len(secondDone) > 0
 
 			require.NoError(t, tx.Rollback(t.Context()))
