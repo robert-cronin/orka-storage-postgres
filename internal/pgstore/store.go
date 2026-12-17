@@ -45,8 +45,8 @@ type Config struct {
 	// Main serves every call that Read and Control do not. Its connections
 	// must use the dataset's schema as their search_path.
 	Main *pgxpool.Pool
-	// Read serves the interactive reads no write waits for, such as lists,
-	// searches and reports, so that they do not wait for a connection behind
+	// Read serves the reads no write waits for, such as lists, searches,
+	// reports and results, so that they do not wait for a connection behind
 	// the writes, nor the writes behind a slow report: see Store.readPool.
 	// Nil uses Main.
 	Read *pgxpool.Pool
