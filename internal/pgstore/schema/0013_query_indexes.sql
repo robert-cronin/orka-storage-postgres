@@ -66,6 +66,11 @@ CREATE INDEX security_findings_recommended ON security_findings (
 	WHERE duplicate_of = '' AND validation_status <> 'failed'
 		AND state NOT IN ('dismissed', 'suppressed', 'false_positive', 'fixed', 'resolved');
 
+-- A scan run's findings are listed newest first. A run belongs to one
+-- RepositoryScan, so the index does not carry it: it serves the list with
+-- and without one, and with and without duplicates.
+CREATE INDEX security_findings_run ON security_findings (namespace, scan_run_id, updated_at DESC, id DESC);
+
 -- A finding's duplicates are found by the finding they duplicate, in any
 -- RepositoryScan of the namespace.
 CREATE INDEX security_findings_canonical ON security_findings (namespace, duplicate_of) WHERE duplicate_of <> '';
