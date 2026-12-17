@@ -284,9 +284,7 @@ func (s *Store) ClaimOutboxProjectionRecords(
 				return nil, err
 			}
 			const due = `((state = 'Pending' AND available_at <= $1) OR (state = 'Delivering' AND lease_expires_at <= $1))`
-			ids, err := selectOutboxClaim(ctx, tx, `SELECT `+outboxColumns(`''::bytea`)+`, octet_length(payload)
-				FROM outbox_projections WHERE `+due+` ORDER BY available_at, created_at, id LIMIT $2`,
-				claimAt, limit, workerID, fence.Name)
+			ids, err := selectOutboxClaim(ctx, tx, outboxClaimCandidatesSQL, claimAt, limit, workerID, fence.Name)
 			if err != nil || len(ids) == 0 {
 				return nil, err
 			}
@@ -317,6 +315,22 @@ func (s *Store) ClaimOutboxProjectionRecords(
 			return leased, nil
 		})
 }
+
+// outboxCandidateSQL selects projections as claim candidates: without their
+// payloads, and followed by the payloads' lengths.
+var outboxCandidateSQL = `SELECT ` + outboxColumns(`''::bytea`) + `, octet_length(payload) FROM outbox_projections`
+
+// outboxClaimCandidatesSQL selects the first due projections in availability
+// order: pending ones whose time has come and delivering ones whose lease
+// has expired. It takes the first of each kind on its own, so that each is
+// read through its partial index, and merges the two.
+var outboxClaimCandidatesSQL = `SELECT * FROM (
+		(` + outboxCandidateSQL + ` WHERE state = 'Pending' AND available_at <= $1
+			ORDER BY available_at, created_at, id LIMIT $2)
+		UNION ALL
+		(` + outboxCandidateSQL + ` WHERE state = 'Delivering' AND lease_expires_at <= $1
+			ORDER BY available_at, created_at, id LIMIT $2)
+	) AS due ORDER BY available_at, created_at, id LIMIT $2`
 
 // selectOutboxClaim returns, in order, the IDs of the candidates the query
 // selects that fit the claim's byte budget: the claim bytes of each
@@ -538,8 +552,9 @@ func outboxCompletionMatches(projection storagev1.OutboxProjection, request stor
 func (s *Store) CountUnsettledOutboxProjections(ctx context.Context) (int64, error) {
 	var count int64
 	err := s.read(ctx, "CountUnsettledOutboxProjections", func(ctx context.Context, tx pgx.Tx) error {
-		if err := tx.QueryRow(ctx, `SELECT count(*) FROM outbox_projections WHERE state IN ('Pending', 'Delivering')`).
-			Scan(&count); err != nil {
+		// Each state is counted through its partial index.
+		if err := tx.QueryRow(ctx, `SELECT (SELECT count(*) FROM outbox_projections WHERE state = 'Pending')
+			+ (SELECT count(*) FROM outbox_projections WHERE state = 'Delivering')`).Scan(&count); err != nil {
 			return fmt.Errorf("count unsettled outbox projections: %w", err)
 		}
 		return nil
