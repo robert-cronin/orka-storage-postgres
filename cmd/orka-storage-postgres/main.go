@@ -3,7 +3,8 @@
 //
 // It migrates the dataset schema, opens its connection pools and serves both
 // contract parts with Orka's adapterkit: TLS, client authentication, limits
-// per call class, and health, readiness and metrics endpoints.
+// per call class, and health, readiness and metrics endpoints. While it
+// serves, it prunes the dataset's expired operation receipts.
 //
 //	orka-storage-postgres [flags]          migrate (unless --migrate=off) and serve
 //	orka-storage-postgres migrate [flags]  migrate and exit
@@ -16,9 +17,12 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
+	"net"
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -27,6 +31,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	storagev1 "github.com/orka-agents/orka/pkg/storage/v1"
+	"github.com/orka-agents/orka/pkg/storage/v1/wire"
 	"github.com/orka-agents/orka/pkg/storage/v1/wire/adapterkit"
 
 	"github.com/orka-agents/orka-storage-postgres/internal/pgconn"
@@ -45,6 +50,27 @@ const (
 	// databaseURLEnv holds the connection string when --database-url is
 	// not given.
 	databaseURLEnv = "ORKA_STORAGE_POSTGRES_DATABASE_URL"
+)
+
+// Defaults the flags derive from the main pool's size. Every admitted call
+// holds one of the pool's connections while its transaction runs, and waits
+// for one otherwise, so the limits follow the pool.
+const (
+	defaultMaxConns        = 16
+	defaultControlMaxConns = 2
+	defaultMinConns        = 4
+	// interactiveCallsPerConn is how many interactive calls are admitted for
+	// each connection of the main pool: 128 for the default pool, which is
+	// adapterkit's own default.
+	interactiveCallsPerConn = 8
+	// connsPerBackgroundCall is how many connections the main pool has for
+	// each background call admitted. Background calls are maintenance,
+	// import and export, which may hold a connection for minutes and are on
+	// no Task's path, so they get a quarter of the pool.
+	connsPerBackgroundCall = 4
+	minBackgroundCalls     = 2
+	// maxPoolConns bounds either pool's size.
+	maxPoolConns = 1 << 16
 )
 
 func main() {
@@ -76,7 +102,16 @@ type options struct {
 	migrate         string
 	maxConns        int
 	controlMaxConns int
+	minConns        int
 	allowIncomplete bool
+
+	maxInteractiveCalls int
+	maxBulkCalls        int
+	maxBackgroundCalls  int
+
+	receiptPruneInterval time.Duration
+	receiptPruneBatch    int
+	metricsAddress       string
 
 	address        string
 	probeAddress   string
@@ -110,8 +145,23 @@ func parseOptions(args []string, output io.Writer) (command string, opts options
 		"durability class the server supports: local-fsync; synchronous-replicated for a server with synchronous high "+
 			"availability; local-buffered for a development server that does not sync its commits")
 	flags.StringVar(&opts.migrate, "migrate", migrateAuto, "migrate the dataset schema before serving: auto or off")
-	flags.IntVar(&opts.maxConns, "max-conns", 16, "connections in the main pool")
-	flags.IntVar(&opts.controlMaxConns, "control-max-conns", 2, "connections reserved for health and ownership calls")
+	flags.IntVar(&opts.maxConns, "max-conns", defaultMaxConns, "connections in the main pool")
+	flags.IntVar(&opts.controlMaxConns, "control-max-conns", defaultControlMaxConns,
+		"connections reserved for health and ownership calls")
+	flags.IntVar(&opts.minConns, "min-conns", defaultMinConns,
+		"connections each pool opens at start and keeps open, up to the pool's size; 0 keeps none")
+	flags.IntVar(&opts.maxInteractiveCalls, "max-interactive-calls", 0,
+		"interactive calls served at once; a call beyond the limit is refused as overloaded (default 8 x --max-conns)")
+	flags.IntVar(&opts.maxBulkCalls, "max-bulk-calls", 0,
+		"bulk calls served at once: results, artifacts and sealed records (default --max-conns)")
+	flags.IntVar(&opts.maxBackgroundCalls, "max-background-calls", 0,
+		"background calls served at once: maintenance, import and export (default --max-conns / 4, at least 2)")
+	flags.DurationVar(&opts.receiptPruneInterval, "receipt-prune-interval", defaultReceiptPruneInterval,
+		"how often the adapter prunes expired operation receipts; 0 turns pruning off")
+	flags.IntVar(&opts.receiptPruneBatch, "receipt-prune-batch", defaultReceiptPruneBatch,
+		"receipts one pruning transaction removes; above about 30 its predicate locks conflict with every write")
+	flags.StringVar(&opts.metricsAddress, "metrics-address", "",
+		"listen address for the adapter's connection pool, retry and pruning metrics, such as :9090; empty serves none")
 	flags.BoolVar(&opts.allowIncomplete, "allow-incomplete", false,
 		"serve although the adapter does not implement every contract method yet; for development only")
 	flags.StringVar(&opts.address, "address", adapterkit.DefaultAddress, "storage listen address")
@@ -145,6 +195,25 @@ func parseOptions(args []string, output io.Writer) (command string, opts options
 		return "", options{}, fmt.Errorf("--migrate must be auto or off, not %q", opts.migrate)
 	case opts.maxConns < 1 || opts.controlMaxConns < 1:
 		return "", options{}, errors.New("--max-conns and --control-max-conns must be at least 1")
+	case opts.minConns < 0:
+		return "", options{}, errors.New("--min-conns must not be negative")
+	case opts.maxInteractiveCalls < 0 || opts.maxBulkCalls < 0 || opts.maxBackgroundCalls < 0:
+		return "", options{}, errors.New("--max-interactive-calls, --max-bulk-calls and --max-background-calls must not be negative")
+	case opts.receiptPruneInterval < 0:
+		return "", options{}, errors.New("--receipt-prune-interval must not be negative")
+	case opts.receiptPruneBatch < 1:
+		return "", options{}, errors.New("--receipt-prune-batch must be at least 1")
+	}
+	opts.maxConns = min(opts.maxConns, maxPoolConns)
+	opts.controlMaxConns = min(opts.controlMaxConns, maxPoolConns)
+	if opts.maxInteractiveCalls == 0 {
+		opts.maxInteractiveCalls = interactiveCallsPerConn * opts.maxConns
+	}
+	if opts.maxBulkCalls == 0 {
+		opts.maxBulkCalls = opts.maxConns
+	}
+	if opts.maxBackgroundCalls == 0 {
+		opts.maxBackgroundCalls = max(minBackgroundCalls, opts.maxConns/connsPerBackgroundCall)
 	}
 	switch storagev1.DurabilityClass(opts.durability) {
 	case storagev1.DurabilityLocalFsync, storagev1.DurabilitySynchronousReplicated, storagev1.DurabilityLocalBuffered:
@@ -210,6 +279,12 @@ func run(ctx context.Context, args []string, output io.Writer, logger *slog.Logg
 		logger.Warn("serving an incomplete build: the methods listed return ErrIncompatible",
 			"missing", len(missing), "methods", missing)
 	}
+	// The background work stops, and is waited for, before the pools close.
+	stopBackground, err := startBackground(ctx, opts, store, mainPool, controlPool, logger)
+	if err != nil {
+		return err
+	}
+	defer stopBackground()
 	return serve(ctx, opts, store, logger)
 }
 
@@ -220,6 +295,71 @@ func run(ctx context.Context, args []string, output io.Writer, logger *slog.Logg
 // transaction reads the dataset row again.
 const descriptionMaxAge = 5 * time.Second
 
+// readinessInterval is how often adapterkit checks readiness, which
+// describes the Store first. It is well under descriptionMaxAge, so the
+// description stays recent enough for every read and no read describes the
+// Store itself: at adapterkit's own ten seconds the description went stale
+// between checks, and each read that found it stale described the Store on
+// the control pool before it ran.
+const readinessInterval = 2 * time.Second
+
+// startBackground starts what the adapter does besides serving calls: it
+// prunes expired operation receipts and serves its own metrics, as opts ask.
+// The function it returns stops both and waits for them.
+func startBackground(
+	ctx context.Context, opts options, store *pgstore.Store, mainPool, controlPool *pgxpool.Pool, logger *slog.Logger,
+) (stop func(), err error) {
+	ctx, cancel := context.WithCancel(ctx)
+	var running sync.WaitGroup
+	stop = func() {
+		cancel()
+		running.Wait()
+	}
+	pruner := newReceiptPruner(store, opts.receiptPruneInterval, opts.receiptPruneBatch, logger)
+	if opts.metricsAddress != "" {
+		listener, err := net.Listen("tcp", opts.metricsAddress)
+		if err != nil {
+			cancel()
+			return nil, fmt.Errorf("listen for metrics: %w", err)
+		}
+		source := metricsSource{
+			retries: store.Retries, pruner: pruner,
+			pools: []namedPool{{name: "main", pool: mainPool}, {name: "control", pool: controlPool}},
+		}
+		running.Go(func() { serveMetrics(ctx, listener, source, logger) })
+	}
+	if pruner.enabled() {
+		running.Go(func() { pruner.run(ctx) })
+	}
+	return stop, nil
+}
+
+// callLimits returns how many calls of each class the wire server admits at
+// once, as opts ask. A class opts leave at zero keeps adapterkit's default,
+// as control calls always do.
+func callLimits(opts options) wire.Limits {
+	return wire.Limits{MaxConcurrent: map[storagev1.CallClass]int{
+		storagev1.CallInteractive: opts.maxInteractiveCalls,
+		storagev1.CallBulk:        opts.maxBulkCalls,
+		storagev1.CallBackground:  opts.maxBackgroundCalls,
+	}}
+}
+
+// concurrentStreams returns how many calls one client connection may have
+// in flight: at least every call limits admit, so the calls of one class
+// never wait at the client behind those of another, and the limits, not
+// the connection, decide what is refused.
+func concurrentStreams(limits wire.Limits) uint32 {
+	total := 0
+	for class, limit := range adapterkit.DefaultLimits().MaxConcurrent {
+		if set := limits.MaxConcurrent[class]; set > 0 {
+			limit = set
+		}
+		total += limit
+	}
+	return uint32(min(max(total, adapterkit.DefaultMaxConcurrentStreams), math.MaxUint32))
+}
+
 // provider is what the adapter serves: both parts of the contract, from
 // one Store.
 type provider interface {
@@ -229,6 +369,7 @@ type provider interface {
 
 // serve serves store over the wire until ctx ends, as opts configure it.
 func serve(ctx context.Context, opts options, store provider, logger *slog.Logger) error {
+	limits := callLimits(opts)
 	return adapterkit.Serve(ctx, adapterkit.Config{
 		State:                 store,
 		Artifacts:             store,
@@ -243,7 +384,10 @@ func serve(ctx context.Context, opts options, store provider, logger *slog.Logge
 		ClientCAFile:          opts.clientCAFile,
 		AllowedClientURIs:     opts.clientURIs,
 		AllowedClientDNSNames: opts.clientDNSNames,
+		Limits:                limits,
+		MaxConcurrentStreams:  concurrentStreams(limits),
 		DescriptionMaxAge:     descriptionMaxAge,
+		ReadinessInterval:     readinessInterval,
 		Logger:                logger,
 	})
 }
@@ -329,7 +473,8 @@ func openPool(ctx context.Context, opts options, connOptions pgconn.Options, max
 	if err := setPassword(opts, &config.ConnConfig.Password); err != nil {
 		return nil, err
 	}
-	connOptions.MaxConns = int32(min(maxConns, 1<<16))
+	connOptions.MaxConns = int32(min(maxConns, maxPoolConns))
+	connOptions.MinConns = int32(min(opts.minConns, maxConns, maxPoolConns))
 	if err := pgconn.Configure(config, connOptions); err != nil {
 		return nil, err
 	}
