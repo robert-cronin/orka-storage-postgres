@@ -494,11 +494,13 @@ func transcriptSearchQuery(filter storagev1.TranscriptSearchFilter) (string, []a
 						AND cutoff.message_id = bound.through_message_id COLLATE "C")
 			) `)
 	}
+	source := transcriptSearchNewestFirst
+	if bounded || filter.SessionName != "" || len(compactStrings(filter.SessionNames)) > 0 {
+		source = transcriptSearchOfSessions
+	}
 	query.WriteString(`SELECT message.id, message.message_id, message.session_name, message.role,
 			COALESCE(message.name, '') AS name, message.content, message.created_at
-		FROM ` + transcriptSearchSource + `
-		JOIN sessions AS session ON session.namespace = message.namespace AND session.name = message.session_name
-		WHERE message.namespace = $1 AND session.session_type <> $2 AND message.content <> ''`)
+		FROM ` + source + ` AND message.content <> ''`)
 	if bounded {
 		query.WriteString(` AND NOT EXISTS (
 			SELECT 1 FROM bounds AS bound
@@ -524,35 +526,33 @@ func transcriptSearchQuery(filter storagev1.TranscriptSearchFilter) (string, []a
 	if roles := compactStrings(filter.Roles); len(roles) > 0 {
 		query.WriteString(` AND message.role = ANY(` + arg(roles) + `::text[])`)
 	}
-	limit := arg(boundedLimit(filter.Limit, defaultTranscriptLimit, maxTranscriptLimit))
-	query.WriteString(` ORDER BY message.created_at DESC, message.id DESC LIMIT ` + limit)
-	if bounded || filter.SessionName != "" || len(compactStrings(filter.SessionNames)) > 0 {
-		return query.String(), args
-	}
-	// A search of the whole namespace reads every message of it to find the
-	// latest few that match. When the namespace's newest messages hold
-	// enough matches those are the result, since any other match is older,
-	// and finding them stops at the last of them. Only a search they do not
-	// satisfy goes on to read the rest.
-	every := query.String()
-	newest := strings.Replace(every, transcriptSearchSource, transcriptSearchNewest, 1)
-	return `WITH newest AS MATERIALIZED (` + newest + `)
-		SELECT id, message_id, session_name, role, name, content, created_at FROM (
-			SELECT * FROM newest WHERE (SELECT count(*) FROM newest) >= ` + limit + `
-			UNION ALL
-			SELECT * FROM (` + every + `) AS every WHERE (SELECT count(*) FROM newest) < ` + limit + `
-		) AS found
-		ORDER BY created_at DESC, id DESC`, args
+	query.WriteString(` ORDER BY message.created_at DESC, message.id DESC LIMIT ` +
+		arg(boundedLimit(filter.Limit, defaultTranscriptLimit, maxTranscriptLimit)))
+	return query.String(), args
 }
 
+// Where a search reads its messages, with the conditions every search has:
+// the namespace, $1, and no Session of the gateway's type, $2.
 const (
-	// transcriptSearchSource is the messages a search reads.
-	transcriptSearchSource = `session_messages AS message`
-	// transcriptSearchNewest is the newest messages of the namespace a
-	// search is of, in the order of its results, which is the order of the
-	// index that lists a namespace's messages.
-	transcriptSearchNewest = `(SELECT * FROM session_messages WHERE namespace = $1
-		ORDER BY created_at DESC, id DESC LIMIT 256) AS message`
+	// transcriptSearchOfSessions is for a search that names its Sessions,
+	// which finds their messages by the Session.
+	transcriptSearchOfSessions = `session_messages AS message
+		JOIN sessions AS session ON session.namespace = message.namespace AND session.name = message.session_name
+		WHERE message.namespace = $1 AND session.session_type <> $2`
+	// transcriptSearchNewestFirst is for a search of the whole namespace. It
+	// reads the messages in the order of the results, which is the order of
+	// the index session_messages_search, so it ends at the last result and
+	// reads every message only for a term with fewer matches than the limit.
+	// PostgreSQL cannot estimate how many messages match a term, and given the
+	// choice it reads and sorts them all. The inner LIMIT, which is no limit,
+	// takes the choice away: conditions stay outside it, and a limit of
+	// unknown size is planned for its first rows, from the index. The
+	// Session's type is looked up for each match, not joined, because a join
+	// may lose the order.
+	transcriptSearchNewestFirst = `(SELECT * FROM session_messages WHERE namespace = $1
+			ORDER BY created_at DESC, id DESC LIMIT (SELECT 9223372036854775807)) AS message
+		WHERE (SELECT session.session_type FROM sessions AS session
+			WHERE session.namespace = message.namespace AND session.name = message.session_name) <> $2`
 )
 
 // transcriptSearchTerms splits a query into terms at whitespace, keeping a
