@@ -22,10 +22,10 @@ import (
 //
 // record_limit, when not NULL, is one more than the records the caller can
 // still take. Each kind's selection stops there, which leaves the caller
-// enough rows to refuse the selection as too large. Rows come in kind order,
-// and each kind in its report order: works and Tasks by start, observations
-// by time and then accounting order, links by work, and pull request
-// observations by time and then number as text.
+// enough rows to refuse the selection as too large. Rows are a kind and its
+// record, and come in kind order, and each kind in its report order: works
+// and Tasks by start, observations by time and then accounting order, links
+// by work, and pull request observations by time and then number as text.
 const usageReportQuery = `WITH
 selection AS (
 	SELECT $1::text COLLATE "C" AS namespace, $2::text COLLATE "C" AS namespace_uid, $3::text COLLATE "C" AS as_of,
@@ -102,6 +102,7 @@ retained_tasks AS MATERIALIZED (
 	WHERE t.started_at <= f.as_of AND (f.namespace_uid IS NULL OR t.namespace_uid = f.namespace_uid)
 	LIMIT (SELECT record_limit FROM selection)
 )
+SELECT kind, data FROM (
 SELECT 'work'::text COLLATE "C" AS kind, w.data, w.started_at::text COLLATE "C" AS ord_time, w.id AS ord_key,
 	''::text COLLATE "C" AS ord_tie, 0::bigint AS ord_seq
 FROM usage_work_requests w, selection f
@@ -122,6 +123,7 @@ WHERE p.namespace = f.namespace AND p.observed_at <= f.as_of AND (f.namespace_ui
 	AND (p.repository, p.number) IN (SELECT l.repository, l.number FROM usage_pr_links l
 		WHERE l.namespace = f.namespace AND l.work_id IN (SELECT id FROM selected_works) AND l.linked_at <= f.as_of
 			AND l.namespace_uid = p.namespace_uid)
+) records
 ORDER BY kind, ord_time, ord_key, ord_tie, ord_seq
 LIMIT (SELECT record_limit FROM selection)`
 
@@ -217,22 +219,20 @@ func loadUsageNamespace(ctx context.Context, tx pgx.Tx, namespace string, filter
 		if filter.MaxRecords > 0 && loaded > filter.MaxRecords {
 			return storagev1.ErrUsageSelectionTooLarge
 		}
-		var kind, data, ordTime, ordKey, ordTie string
-		var ordSeq int64
-		if err := rows.Scan(&kind, &data, &ordTime, &ordKey, &ordTie, &ordSeq); err != nil {
-			return fmt.Errorf("read usage record: %w", err)
-		}
-		switch kind {
+		// Both columns are text, which a row holds as its bytes until the
+		// next row is read, so a record is decoded where it lies.
+		raw := rows.RawValues()
+		switch string(raw[0]) {
 		case "work":
-			err = appendUsageRecord(&result.Works, data)
+			err = appendEncodedUsageRecord(&result.Works, raw[1])
 		case "task":
-			err = appendUsageRecord(&result.Tasks, data)
+			err = appendEncodedUsageRecord(&result.Tasks, raw[1])
 		case "observation":
-			err = appendUsageRecord(&result.Observations, data)
+			err = appendEncodedUsageRecord(&result.Observations, raw[1])
 		case "link":
-			err = appendUsageRecord(&result.Links, data)
+			err = appendEncodedUsageRecord(&result.Links, raw[1])
 		case "pr":
-			err = appendUsageRecord(&result.PullRequests, data)
+			err = appendEncodedUsageRecord(&result.PullRequests, raw[1])
 		}
 		if err != nil {
 			return err
@@ -241,6 +241,17 @@ func loadUsageNamespace(ctx context.Context, tx pgx.Tx, namespace string, filter
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("load usage of namespace %q: %w", namespace, err)
 	}
+	return nil
+}
+
+// appendEncodedUsageRecord decodes the bytes of a stored usage record and
+// appends it to values.
+func appendEncodedUsageRecord[T any](values *[]T, data []byte) error {
+	var value T
+	if err := decodeEncodedUsageRecord(data, &value); err != nil {
+		return err
+	}
+	*values = append(*values, value)
 	return nil
 }
 
