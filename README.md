@@ -31,6 +31,20 @@ Orka. The design, and the order in which families are built, are described in
   `--password-host`, and never an Azure server.
 - The adapter process is built on Orka's `wire/adapterkit`: TLS, client authentication by bearer
   token or mTLS, per-class concurrency limits, and health, readiness and metrics endpoints.
+- While it serves, the adapter prunes the dataset's expired operation receipts in small batches.
+
+## Operating it
+
+[docs/operations.md](docs/operations.md) covers the flags that matter under load and the
+PostgreSQL settings to review. In short:
+
+| Flag | Default | |
+| --- | --- | --- |
+| `--max-conns`, `--control-max-conns` | 16, 2 | Size of the main and the control connection pool. |
+| `--min-conns` | 4 | Connections each pool keeps open, capped at its size. |
+| `--max-interactive-calls`, `--max-bulk-calls`, `--max-background-calls` | 8, 1 and ¼ times `--max-conns` | Calls admitted at once, by class; one more is refused as overloaded. |
+| `--receipt-prune-interval`, `--receipt-prune-batch` | `1m`, 25 | Pruning of expired operation receipts; an interval of `0` turns it off. |
+| `--metrics-address` | none | Serves the adapter's pool, retry and pruning metrics, beside adapterkit's on `--probe-address`. |
 
 ## Running the conformance suite
 
