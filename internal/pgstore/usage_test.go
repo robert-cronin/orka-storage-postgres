@@ -297,6 +297,53 @@ func TestLoadUsageListsEqualTimesInAccountingOrder(t *testing.T) {
 	require.Equal(t, []string{"z", "a", "m"}, observationIDs(data.Observations))
 }
 
+// A report of a period keeps the period's observations that belong to no
+// Task, and with them every other observation of their counters, also from
+// before the period. An observation outside the period whose counter has none
+// inside it is left out.
+func TestAUsageReportOfAPeriodKeepsObservationsWithoutATask(t *testing.T) {
+	store := newDataset(t)
+	epoch := advance(t, store)
+	day := func(n int) time.Time { return usageTime.AddDate(0, 0, n) }
+	require.NoError(t, store.RegisterUsageTask(writeContext(t, store, epoch, "RegisterUsageTask"), storagev1.UsageTask{
+		Namespace: namespace, NamespaceUID: "ns-1", TaskUID: "known", TaskName: "known", Phase: "Running", StartedAt: day(0),
+	}))
+	for _, o := range []struct {
+		id, taskUID, namespaceUID, counter string
+		day                                int
+	}{
+		{"known-in", "known", "ns-1", "known", 5},
+		{"orphan-before", "orphan", "ns-1", "orphan", 1},
+		{"orphan-in", "orphan", "ns-1", "orphan", 5},
+		{"orphan-out", "other-orphan", "ns-1", "other", 1},
+		{"other-uid-in", "stray", "ns-2", "other-uid", 6},
+	} {
+		observation := usageObservation(o.id)
+		observation.TaskUID, observation.TaskName, observation.NamespaceUID = o.taskUID, o.taskUID, o.namespaceUID
+		observation.CounterID, observation.ObservedAt = o.counter, day(o.day)
+		recordUsage(t, store, epoch, observation)
+	}
+	report := func(filter storagev1.UsageFilter) []string {
+		t.Helper()
+		filter.Namespaces, filter.AsOf = []string{namespace}, day(30)
+		data, err := store.LoadUsage(t.Context(), filter)
+		require.NoError(t, err)
+		return observationIDs(data.Observations)
+	}
+	// The known Task started before the period, so its own observation is
+	// left out with it.
+	require.Equal(t, []string{"orphan-before", "orphan-in", "other-uid-in"}, report(storagev1.UsageFilter{From: day(4), Until: day(10)}))
+	require.Equal(t, []string{"orphan-before", "orphan-in"}, report(storagev1.UsageFilter{From: day(4), Until: day(6)}),
+		"the period ends before its bound")
+	require.Equal(t, []string{"orphan-before", "orphan-in", "other-uid-in"}, report(storagev1.UsageFilter{From: day(4)}))
+	require.Equal(t, []string{"orphan-before", "orphan-out", "known-in", "orphan-in"}, report(storagev1.UsageFilter{Until: day(2)}))
+	require.Len(t, report(storagev1.UsageFilter{}), 5)
+	require.Equal(t, []string{"orphan-before", "orphan-in"}, report(storagev1.UsageFilter{
+		From: day(4), NamespaceUIDs: map[string]string{namespace: "ns-1"},
+	}))
+	require.Empty(t, report(storagev1.UsageFilter{From: day(4), Repository: "owner/repo"}), "an observation has no repository")
+}
+
 // Retention compares a Task's last phase time at second precision, as the
 // SQLite engine does: a Task whose last phase is in the cutoff's second,
 // even before the cutoff itself, keeps its work.
