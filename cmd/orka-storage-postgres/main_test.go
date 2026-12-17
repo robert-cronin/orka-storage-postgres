@@ -27,6 +27,8 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/jackc/pgx/v5"
+	storagev1 "github.com/orka-agents/orka/pkg/storage/v1"
+	"github.com/orka-agents/orka/pkg/storage/v1/wire/adapterkit"
 	"github.com/stretchr/testify/require"
 
 	"github.com/orka-agents/orka-storage-postgres/internal/pgstore"
@@ -61,6 +63,10 @@ func TestOptionsAreValidated(t *testing.T) {
 		"unknown flag":       {"--database-url", "postgres://localhost/orka", "--unknown"},
 		"migrate, no flags":  {"migrate"},
 		"unknown durability": {"--database-url", "postgres://localhost/orka", "--durability", "async-replicated"},
+		"negative min conns": {"--database-url", "postgres://localhost/orka", "--min-conns", "-1"},
+		"negative limit":     {"--database-url", "postgres://localhost/orka", "--max-bulk-calls", "-1"},
+		"negative interval":  {"--database-url", "postgres://localhost/orka", "--receipt-prune-interval", "-1s"},
+		"no prune batch":     {"--database-url", "postgres://localhost/orka", "--receipt-prune-batch", "0"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, _, err := parseOptions(args, io.Discard)
@@ -72,6 +78,50 @@ func TestOptionsAreValidated(t *testing.T) {
 	require.Equal(t, "migrate", command)
 	require.Equal(t, "s", opts.schema)
 	require.Equal(t, "entra", opts.auth, "Entra ID is the default sign-in")
+}
+
+// The pools keep warm connections, the call limits follow the main pool's
+// size, receipts are pruned in batches small enough for their predicate
+// locks to stay narrow, and the adapter's own metrics are off, unless the
+// flags say otherwise.
+func TestPoolLimitAndMaintenanceDefaults(t *testing.T) {
+	parse := func(args ...string) options {
+		t.Helper()
+		_, opts, err := parseOptions(append([]string{"--database-url", "postgres://localhost/orka"}, args...), io.Discard)
+		require.NoError(t, err)
+		return opts
+	}
+	limitsOf := func(opts options) [3]int {
+		limits := callLimits(opts).MaxConcurrent
+		return [3]int{limits[storagev1.CallInteractive], limits[storagev1.CallBulk], limits[storagev1.CallBackground]}
+	}
+
+	opts := parse()
+	require.Equal(t, 16, opts.maxConns)
+	require.Equal(t, 2, opts.controlMaxConns)
+	require.Equal(t, 4, opts.minConns)
+	require.Equal(t, [3]int{128, 16, 4}, limitsOf(opts), "interactive, bulk and background calls for a pool of 16")
+	require.EqualValues(t, adapterkit.DefaultMaxConcurrentStreams, concurrentStreams(callLimits(opts)))
+	require.Equal(t, time.Minute, opts.receiptPruneInterval)
+	require.Equal(t, 25, opts.receiptPruneBatch)
+	require.Empty(t, opts.metricsAddress)
+
+	opts = parse("--max-conns", "64")
+	require.Equal(t, [3]int{512, 64, 16}, limitsOf(opts), "the limits follow the pool")
+	require.EqualValues(t, 512+64+16+adapterkit.DefaultLimits().MaxConcurrent[storagev1.CallControl], concurrentStreams(callLimits(opts)),
+		"one client connection carries every call the limits admit")
+	require.Equal(t, [3]int{8, 1, 2}, limitsOf(parse("--max-conns", "1")), "no limit derives to zero, which adapterkit reads as unset")
+
+	opts = parse("--max-conns", "32", "--min-conns", "0", "--max-interactive-calls", "100", "--max-bulk-calls", "12",
+		"--max-background-calls", "4", "--receipt-prune-interval", "0", "--receipt-prune-batch", "10", "--metrics-address", ":9090")
+	require.Equal(t, [3]int{100, 12, 4}, limitsOf(opts), "a limit given is kept")
+	require.Zero(t, opts.minConns)
+	require.Zero(t, opts.receiptPruneInterval, "an interval of zero turns pruning off")
+	require.False(t, newReceiptPruner(nil, opts.receiptPruneInterval, opts.receiptPruneBatch, discardLogger()).enabled())
+	require.Equal(t, ":9090", opts.metricsAddress)
+
+	require.Empty(t, callLimits(options{}).MaxConcurrent[storagev1.CallControl], "control calls keep adapterkit's limit")
+	require.EqualValues(t, adapterkit.DefaultMaxConcurrentStreams, concurrentStreams(callLimits(options{})))
 }
 
 // The connection string comes from the environment when the flag is not
