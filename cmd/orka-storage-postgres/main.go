@@ -54,9 +54,11 @@ const (
 
 // Defaults the flags derive from the main pool's size. Every admitted call
 // holds one of the pool's connections while its transaction runs, and waits
-// for one otherwise, so the limits follow the pool.
+// for one otherwise, so the limits follow the pool. The read pool adds none:
+// its reads are interactive calls, which adapterkit admits with the writes.
 const (
 	defaultMaxConns        = 16
+	defaultReadMaxConns    = 8
 	defaultControlMaxConns = 2
 	defaultMinConns        = 4
 	// interactiveCallsPerConn is how many interactive calls are admitted for
@@ -101,6 +103,7 @@ type options struct {
 	durability      string
 	migrate         string
 	maxConns        int
+	readMaxConns    int
 	controlMaxConns int
 	minConns        int
 	allowIncomplete bool
@@ -146,6 +149,9 @@ func parseOptions(args []string, output io.Writer) (command string, opts options
 			"availability; local-buffered for a development server that does not sync its commits")
 	flags.StringVar(&opts.migrate, "migrate", migrateAuto, "migrate the dataset schema before serving: auto or off")
 	flags.IntVar(&opts.maxConns, "max-conns", defaultMaxConns, "connections in the main pool")
+	flags.IntVar(&opts.readMaxConns, "read-max-conns", defaultReadMaxConns,
+		"connections in the read pool, for the interactive reads no write waits for, such as lists, searches and reports; "+
+			"0 serves them from the main pool")
 	flags.IntVar(&opts.controlMaxConns, "control-max-conns", defaultControlMaxConns,
 		"connections reserved for health and ownership calls")
 	flags.IntVar(&opts.minConns, "min-conns", defaultMinConns,
@@ -195,6 +201,8 @@ func parseOptions(args []string, output io.Writer) (command string, opts options
 		return "", options{}, fmt.Errorf("--migrate must be auto or off, not %q", opts.migrate)
 	case opts.maxConns < 1 || opts.controlMaxConns < 1:
 		return "", options{}, errors.New("--max-conns and --control-max-conns must be at least 1")
+	case opts.readMaxConns < 0:
+		return "", options{}, errors.New("--read-max-conns must not be negative")
 	case opts.minConns < 0:
 		return "", options{}, errors.New("--min-conns must not be negative")
 	case opts.maxInteractiveCalls < 0 || opts.maxBulkCalls < 0 || opts.maxBackgroundCalls < 0:
@@ -205,6 +213,7 @@ func parseOptions(args []string, output io.Writer) (command string, opts options
 		return "", options{}, errors.New("--receipt-prune-batch must be at least 1")
 	}
 	opts.maxConns = min(opts.maxConns, maxPoolConns)
+	opts.readMaxConns = min(opts.readMaxConns, maxPoolConns)
 	opts.controlMaxConns = min(opts.controlMaxConns, maxPoolConns)
 	if opts.maxInteractiveCalls == 0 {
 		opts.maxInteractiveCalls = interactiveCallsPerConn * opts.maxConns
@@ -259,8 +268,18 @@ func run(ctx context.Context, args []string, output io.Writer, logger *slog.Logg
 		return err
 	}
 	defer controlPool.Close()
+	pools := []namedPool{{name: "main", pool: mainPool}, {name: "control", pool: controlPool}}
+	// Without a read pool the Store serves every read from the main pool.
+	var readPool *pgxpool.Pool
+	if opts.readMaxConns > 0 {
+		if readPool, err = openPool(ctx, opts, connOptions, opts.readMaxConns); err != nil {
+			return err
+		}
+		defer readPool.Close()
+		pools = append(pools, namedPool{name: "read", pool: readPool})
+	}
 	store, err := pgstore.New(pgstore.Config{
-		Main: mainPool, Control: controlPool, Durability: storagev1.DurabilityClass(opts.durability),
+		Main: mainPool, Read: readPool, Control: controlPool, Durability: storagev1.DurabilityClass(opts.durability),
 	})
 	if err != nil {
 		return err
@@ -282,7 +301,7 @@ func run(ctx context.Context, args []string, output io.Writer, logger *slog.Logg
 			"missing", len(missing), "methods", missing)
 	}
 	// The background work stops, and is waited for, before the pools close.
-	stopBackground, err := startBackground(ctx, opts, store, mainPool, controlPool, logger)
+	stopBackground, err := startBackground(ctx, opts, store, pools, logger)
 	if err != nil {
 		return err
 	}
@@ -306,10 +325,11 @@ const descriptionMaxAge = 5 * time.Second
 const readinessInterval = 2 * time.Second
 
 // startBackground starts what the adapter does besides serving calls: it
-// prunes expired operation receipts and serves its own metrics, as opts ask.
-// The function it returns stops both and waits for them.
+// prunes expired operation receipts and serves its own metrics, those of
+// pools among them, as opts ask. The function it returns stops both and
+// waits for them.
 func startBackground(
-	ctx context.Context, opts options, store *pgstore.Store, mainPool, controlPool *pgxpool.Pool, logger *slog.Logger,
+	ctx context.Context, opts options, store *pgstore.Store, pools []namedPool, logger *slog.Logger,
 ) (stop func(), err error) {
 	ctx, cancel := context.WithCancel(ctx)
 	var running sync.WaitGroup
@@ -324,10 +344,7 @@ func startBackground(
 			cancel()
 			return nil, fmt.Errorf("listen for metrics: %w", err)
 		}
-		source := metricsSource{
-			retries: store.Retries, pruner: pruner,
-			pools: []namedPool{{name: "main", pool: mainPool}, {name: "control", pool: controlPool}},
-		}
+		source := metricsSource{retries: store.Retries, pruner: pruner, pools: pools}
 		running.Go(func() { serveMetrics(ctx, listener, source, logger) })
 	}
 	if pruner.enabled() {

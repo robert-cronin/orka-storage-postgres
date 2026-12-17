@@ -65,6 +65,7 @@ func TestOptionsAreValidated(t *testing.T) {
 		"migrate, no flags":  {"migrate"},
 		"unknown durability": {"--database-url", "postgres://localhost/orka", "--durability", "async-replicated"},
 		"negative min conns": {"--database-url", "postgres://localhost/orka", "--min-conns", "-1"},
+		"negative read pool": {"--database-url", "postgres://localhost/orka", "--read-max-conns", "-1"},
 		"negative limit":     {"--database-url", "postgres://localhost/orka", "--max-bulk-calls", "-1"},
 		"negative interval":  {"--database-url", "postgres://localhost/orka", "--receipt-prune-interval", "-1s"},
 		"no prune batch":     {"--database-url", "postgres://localhost/orka", "--receipt-prune-batch", "0"},
@@ -81,10 +82,11 @@ func TestOptionsAreValidated(t *testing.T) {
 	require.Equal(t, "entra", opts.auth, "Entra ID is the default sign-in")
 }
 
-// The pools keep warm connections, the call limits follow the main pool's
-// size and leave half of it to interactive calls, receipts are pruned in
-// batches small enough for their predicate locks to stay narrow, and the
-// adapter's own metrics are off, unless the flags say otherwise.
+// The pools keep warm connections, interactive reads have a pool of their
+// own, the call limits follow the main pool's size and leave half of it to
+// interactive calls, receipts are pruned in batches small enough for their
+// predicate locks to stay narrow, and the adapter's own metrics are off,
+// unless the flags say otherwise.
 func TestPoolLimitAndMaintenanceDefaults(t *testing.T) {
 	parse := func(args ...string) options {
 		t.Helper()
@@ -99,6 +101,7 @@ func TestPoolLimitAndMaintenanceDefaults(t *testing.T) {
 
 	opts := parse()
 	require.Equal(t, 16, opts.maxConns)
+	require.Equal(t, 8, opts.readMaxConns)
 	require.Equal(t, 2, opts.controlMaxConns)
 	require.Equal(t, 4, opts.minConns)
 	require.Equal(t, [3]int{128, 16, 2}, limitsOf(opts), "interactive, bulk and background calls for a pool of 16")
@@ -107,8 +110,10 @@ func TestPoolLimitAndMaintenanceDefaults(t *testing.T) {
 	require.Equal(t, 25, opts.receiptPruneBatch)
 	require.Empty(t, opts.metricsAddress)
 
-	opts = parse("--max-conns", "64")
-	require.Equal(t, [3]int{512, 64, 8}, limitsOf(opts), "the limits follow the pool")
+	opts = parse("--max-conns", "64", "--read-max-conns", "32")
+	require.Equal(t, 32, opts.readMaxConns)
+	require.Equal(t, [3]int{512, 64, 8}, limitsOf(opts), "the limits follow the main pool, whatever the read pool's size")
+	require.Zero(t, parse("--read-max-conns", "0").readMaxConns, "no read pool: the main pool serves its reads")
 	require.EqualValues(t, 512+64+8+adapterkit.DefaultLimits().MaxConcurrent[storagev1.CallControl], concurrentStreams(callLimits(opts)),
 		"one client connection carries every call the limits admit")
 	for _, size := range []int{8, 16, 24, 32, 64, 128} {

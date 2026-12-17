@@ -138,6 +138,8 @@ func TestTheAdapterServesItsOwnMetricsAndPrunes(t *testing.T) {
 
 	require.EqualValues(t, 6, metricValue(t, text, `orka_storage_postgres_pool_max_connections{pool="main"}`))
 	require.EqualValues(t, 2, metricValue(t, text, `orka_storage_postgres_pool_max_connections{pool="control"}`))
+	require.EqualValues(t, defaultReadMaxConns, metricValue(t, text, `orka_storage_postgres_pool_max_connections{pool="read"}`),
+		"the read pool is served unless --read-max-conns=0")
 	require.Positive(t, metricValue(t, text, `orka_storage_postgres_pool_acquires_total{pool="control"}`),
 		"the readiness check ran on the control pool")
 	require.Positive(t, metricValue(t, text, `orka_storage_postgres_pool_acquires_total{pool="main"}`), "the pruner ran on the main pool")
