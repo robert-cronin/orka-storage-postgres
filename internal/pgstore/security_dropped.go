@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 	"time"
 
@@ -134,11 +133,13 @@ func insertDroppedFindingTx(
 	return stored, nil
 }
 
+// ListDroppedFindings implements storagev1.SecurityStore: newest first, then
+// by ID descending, a page after the cursor's creation time and ID.
 func (s *Store) ListDroppedFindings(
 	ctx context.Context,
 	f storagev1.DroppedFindingFilter,
 ) ([]storagev1.DroppedFinding, string, error) {
-	offset, err := parseOffsetCursor(f.Cursor)
+	after, err := decodePageCursor(f.Cursor, 1)
 	if err != nil {
 		return nil, "", err
 	}
@@ -166,36 +167,44 @@ func (s *Store) ListDroppedFindings(
 		args = append(args, "%"+contains+"%")
 		conditions = append(conditions, fmt.Sprintf(`reason ILIKE $%d ESCAPE E'\\'`, len(args)))
 	}
-	args = append(args, limit, offset)
+	if after != nil {
+		args = append(args, after.at, after.ties[0])
+		conditions = append(conditions, fmt.Sprintf("(created_at,id) < ($%d,$%d)", len(args)-1, len(args)))
+	}
+	args = append(args, limit)
 	query := `SELECT id,namespace,repository_scan,scan_run_id,task_name,slice_id,reason,layer,sample_json,created_at
 		FROM security_dropped_findings WHERE ` + strings.Join(conditions, " AND ")
-	query += fmt.Sprintf(` ORDER BY created_at DESC,id DESC LIMIT $%d OFFSET $%d`, len(args)-1, len(args))
+	query += fmt.Sprintf(` ORDER BY created_at DESC,id DESC LIMIT $%d`, len(args))
 	var values []storagev1.DroppedFinding
 	err = s.read(ctx, "ListDroppedFindings", func(ctx context.Context, tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, query, args...)
 		if err != nil {
 			return err
 		}
-		defer rows.Close()
 		values = nil
-		for rows.Next() {
-			var d storagev1.DroppedFinding
-			if err := rows.Scan(
-				&d.ID, &d.Namespace, &d.RepositoryScan, &d.ScanRunID, &d.TaskName,
-				&d.SliceID, &d.Reason, &d.Layer, &d.SampleJSON, timeColumn{&d.CreatedAt},
-			); err != nil {
-				return err
+		var d storagev1.DroppedFinding
+		_, err = pgx.ForEachRow(rows, []any{
+			&d.ID, &d.Namespace, &d.RepositoryScan, &d.ScanRunID, &d.TaskName,
+			&d.SliceID, &d.Reason, &d.Layer, &d.SampleJSON, timeColumn{&d.CreatedAt},
+		}, func() error {
+			if values == nil {
+				values = make([]storagev1.DroppedFinding, 0, min(limit, maxPagePresize))
 			}
 			values = append(values, d)
-		}
-		return rows.Err()
+			return nil
+		})
+		return err
 	})
 	if err != nil {
 		return nil, "", err
 	}
-	next := ""
-	if len(values) == limit {
-		next = strconv.FormatInt(offset+int64(len(values)), 10)
+	if len(values) < limit {
+		return values, "", nil
+	}
+	last := values[limit-1]
+	next, err := encodePageCursor(last.CreatedAt, last.ID)
+	if err != nil {
+		return nil, "", err
 	}
 	return values, next, nil
 }

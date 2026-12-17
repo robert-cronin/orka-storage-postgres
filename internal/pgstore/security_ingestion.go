@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
-	"strconv"
 	"strings"
 	"time"
 
@@ -764,8 +763,74 @@ func writeIngestionStep(ctx context.Context, tx pgx.Tx, st storagev1.ScanIngesti
 	}
 }
 
+// The Recommended order of findings ranks severity, then validation, then
+// confidence, each highest first, before update time and ID. A page reads
+// the three ranks of each finding as trailing columns, so its cursor holds
+// exactly what the order compared.
+const (
+	findingSeverityRank = `CASE severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low'
+    THEN 1 ELSE 0 END`
+	findingValidationRank = `CASE validation_status WHEN 'validated' THEN 3 WHEN 'unvalidated' THEN 2
+    WHEN 'skipped' THEN 1 ELSE 0 END`
+	findingConfidenceRank = `CASE confidence WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN
+    'low' THEN 1 ELSE 0 END`
+)
+
+// findingRanks are a finding's ranks in the Recommended order.
+type findingRanks struct{ severity, validation, confidence int32 }
+
+// encodeRecommendedCursor returns the cursor of the page after a finding in
+// the Recommended order. Its first part is the three ranks, one digit each,
+// which no orka_time is: the cursor of one order is refused in the other.
+func encodeRecommendedCursor(ranks findingRanks, last *storagev1.Finding) (string, error) {
+	updatedAt, err := encodeTime(last.UpdatedAt)
+	if err != nil {
+		return "", err
+	}
+	rest, err := json.Marshal([2]string{updatedAt, last.ID})
+	if err != nil {
+		return "", fmt.Errorf("encode a findings cursor: %w", err)
+	}
+	return encodeKeysetCursor(fmt.Sprintf("%d%d%d", ranks.severity, ranks.validation, ranks.confidence), string(rest)), nil
+}
+
+// decodeRecommendedCursor reads what encodeRecommendedCursor wrote: the
+// ranks, update time and ID a page starts after.
+func decodeRecommendedCursor(cursor string) (findingRanks, *pageKey, error) {
+	first, rest, err := decodeCursorParts(cursor)
+	if err != nil {
+		return findingRanks{}, nil, err
+	}
+	var key []string
+	if len(first) != 3 || json.Unmarshal([]byte(rest), &key) != nil || len(key) != 2 {
+		return findingRanks{}, nil, invalidCursor()
+	}
+	for _, digit := range []byte(first) {
+		if digit < '0' || digit > '4' {
+			return findingRanks{}, nil, invalidCursor()
+		}
+	}
+	if _, err := decodeTime(key[0]); err != nil {
+		return findingRanks{}, nil, invalidCursor()
+	}
+	ranks := findingRanks{severity: int32(first[0] - '0'), validation: int32(first[1] - '0'), confidence: int32(first[2] - '0')}
+	return ranks, &pageKey{at: key[0], ties: key[1:]}, nil
+}
+
+// listFindingsTx reads a page of findings: most recently updated first and
+// then by ID descending, or in the Recommended order. The page starts after
+// the cursor's sort key.
 func listFindingsTx(ctx context.Context, tx pgx.Tx, f storagev1.FindingFilter) ([]storagev1.Finding, string, error) {
-	offset, e := parseOffsetCursor(f.Cursor)
+	var after *pageKey
+	var afterRanks findingRanks
+	var e error
+	switch {
+	case f.Cursor == "":
+	case f.Recommended:
+		afterRanks, after, e = decodeRecommendedCursor(f.Cursor)
+	default:
+		after, e = decodePageCursor(f.Cursor, 1)
+	}
 	if e != nil {
 		return nil, "", e
 	}
@@ -794,38 +859,66 @@ func listFindingsTx(ctx context.Context, tx pgx.Tx, f storagev1.FindingFilter) (
 	if !f.IncludeDuplicates {
 		conditions = append(conditions, "duplicate_of=''")
 	}
+	columns := findingColumns
 	order := ` ORDER BY updated_at DESC,id DESC`
 	if f.Recommended {
 		conditions = append(conditions,
 			"validation_status<>'failed' AND state NOT IN ('dismissed','suppressed','false_positive','fixed','resolved')",
 		)
-		order = ` ORDER BY CASE severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low'
-    THEN 1 ELSE 0 END DESC, CASE validation_status WHEN 'validated' THEN 3 WHEN 'unvalidated' THEN 2
-    WHEN 'skipped' THEN 1 ELSE 0 END DESC, CASE confidence WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN
-    'low' THEN 1 ELSE 0 END DESC,updated_at DESC,id DESC`
+		columns += `,` + findingSeverityRank + `,` + findingValidationRank + `,` + findingConfidenceRank
+		order = ` ORDER BY ` + findingSeverityRank + ` DESC, ` + findingValidationRank + ` DESC, ` +
+			findingConfidenceRank + ` DESC,updated_at DESC,id DESC`
 	}
-	args = append(args, limit, offset)
-	query := `SELECT ` + findingColumns + ` FROM security_findings WHERE ` + strings.Join(conditions, " AND ")
-	query += order + fmt.Sprintf(` LIMIT $%d OFFSET $%d`, len(args)-1, len(args))
+	switch {
+	case after == nil:
+	case f.Recommended:
+		args = append(args, afterRanks.severity, afterRanks.validation, afterRanks.confidence, after.at, after.ties[0])
+		n := len(args)
+		conditions = append(conditions, fmt.Sprintf(`(%s,%s,%s,updated_at,id) < ($%d::integer,$%d::integer,$%d::integer,$%d,$%d)`,
+			findingSeverityRank, findingValidationRank, findingConfidenceRank, n-4, n-3, n-2, n-1, n))
+	default:
+		args = append(args, after.at, after.ties[0])
+		conditions = append(conditions, fmt.Sprintf(`(updated_at,id) < ($%d,$%d)`, len(args)-1, len(args)))
+	}
+	args = append(args, limit)
+	query := `SELECT ` + columns + ` FROM security_findings WHERE ` + strings.Join(conditions, " AND ")
+	query += order + fmt.Sprintf(` LIMIT $%d`, len(args))
 	rows, e := tx.Query(ctx, query, args...)
 	if e != nil {
 		return nil, "", e
 	}
 	defer rows.Close()
 	var values []storagev1.Finding
+	var ranks findingRanks
+	var row rowScanner = rows
+	if f.Recommended {
+		row = trailingColumns{row: rows, more: []any{&ranks.severity, &ranks.validation, &ranks.confidence}}
+	}
 	for rows.Next() {
-		v, err := scanFinding(rows)
+		v, err := scanFinding(row)
 		if err != nil {
 			return nil, "", err
+		}
+		if values == nil {
+			values = make([]storagev1.Finding, 0, min(limit, maxPagePresize))
 		}
 		values = append(values, v)
 	}
 	if e = rows.Err(); e != nil {
 		return nil, "", e
 	}
+	if len(values) < limit {
+		return values, "", nil
+	}
+	last := &values[limit-1]
 	next := ""
-	if len(values) == limit {
-		next = strconv.FormatInt(offset+int64(len(values)), 10)
+	if f.Recommended {
+		next, e = encodeRecommendedCursor(ranks, last)
+	} else {
+		next, e = encodePageCursor(last.UpdatedAt, last.ID)
+	}
+	if e != nil {
+		return nil, "", e
 	}
 	return values, next, nil
 }
