@@ -598,7 +598,8 @@ func boundedLimit(limit, def, maximum int) int {
 // differ when lowercasing changes a letter's byte width.
 func buildSnippet(content, term string, maxLen int) string {
 	content = strings.Join(strings.Fields(content), " ")
-	if maxLen <= 0 || len([]rune(content)) <= maxLen {
+	length := utf8.RuneCountInString(content)
+	if maxLen <= 0 || length <= maxLen {
 		return content
 	}
 	idx := -1
@@ -617,25 +618,37 @@ func buildSnippet(content, term string, maxLen int) string {
 			}
 		}
 	}
-	runes := []rune(content)
 	if idx < 0 {
-		return string(runes[:maxLen]) + "…"
+		return content[:runeOffset(content, maxLen)] + "…"
 	}
 	// strings.ToLower maps each rune to one rune, perhaps of another byte width,
 	// so the match starts at the same rune in content as in lowerContent.
 	center := utf8.RuneCountInString(lowerContent[:idx])
 	start := max(center-maxLen/3, 0)
 	end := start + maxLen
-	if end > len(runes) {
-		end = len(runes)
+	if end > length {
+		end = length
 		start = max(end-maxLen, 0)
 	}
-	snippet := string(runes[start:end])
+	from := runeOffset(content, start)
+	snippet := content[from : from+runeOffset(content[from:], end-start)]
 	if start > 0 {
 		snippet = "…" + snippet
 	}
-	if end < len(runes) {
+	if end < length {
 		snippet += "…"
 	}
 	return snippet
+}
+
+// runeOffset returns the offset in s of its rune at index, or the length of
+// s when it has no more than index runes.
+func runeOffset(s string, index int) int {
+	for offset := range s {
+		if index == 0 {
+			return offset
+		}
+		index--
+	}
+	return len(s)
 }
