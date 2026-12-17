@@ -791,7 +791,13 @@ func readUsageRecord[T any](ctx context.Context, tx pgx.Tx, query string, args .
 
 // decodeUsageRecord decodes a stored usage record into target, in UTC.
 func decodeUsageRecord[T any](data string, target *T) error {
-	if err := json.Unmarshal([]byte(data), target); err != nil {
+	return decodeEncodedUsageRecord([]byte(data), target)
+}
+
+// decodeEncodedUsageRecord decodes the bytes of a stored usage record into
+// target, in UTC.
+func decodeEncodedUsageRecord[T any](data []byte, target *T) error {
+	if err := json.Unmarshal(data, target); err != nil {
 		return fmt.Errorf("decode stored usage record: %w", err)
 	}
 	utcUsageTimes(target)
