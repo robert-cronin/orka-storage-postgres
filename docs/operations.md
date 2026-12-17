@@ -42,12 +42,19 @@ production server will do.
   over long periods, need more of them. Raise `--read-max-conns` when
   `orka_storage_postgres_pool_empty_acquire_wait_seconds_total{pool="read"}`
   grows. A read pool does not make a read's own statement faster: a report
-  that takes 100 ms on a busy server still does. In one test on a shared
-  machine with 64 writers and 8 readers, 10 pairs of runs with and without
-  the read pool, it halved the median read and left the write rate and the
-  p99 of all reads, which the reports set, about the same. With 32 readers
-  that never paused, 8 connections were all in use and reads waited as long
-  as they did without the pool.
+  that takes 100 ms on a busy server still does.
+- **What the read pool costs and gains.** It adds connections, so on a server
+  short of CPU each statement runs a little slower. On a shared, busy machine
+  with 8 readers, 27 pairs of runs with and without it, at 64 and at 256
+  writers, had the median read 30% to 55% lower with it, and no wait for a
+  connection. The write rate was lower with it in 18 of the 27, by 3% to 14%
+  in the three larger sets and 30% in the smallest, and the p99 of all reads,
+  which the reports set, went either way. Giving the same 8 connections to the
+  main pool instead kept the reads in the writers' queue: at 256 writers it
+  did no better for reads than no read pool. With 32 readers that never
+  paused, all 8 connections were in use and reads waited as long as they did
+  without the pool. Set `--read-max-conns=0` where the write rate matters more
+  than how soon a list loads.
 - **More connections are not more throughput.** Every connection in use is a
   concurrent `SERIALIZABLE` transaction, and concurrent transactions that
   touch the same rows fail and run again. In one sweep of the concurrent Task
