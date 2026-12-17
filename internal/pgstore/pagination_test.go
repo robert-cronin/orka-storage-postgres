@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -723,4 +724,60 @@ func TestListPatchProposalsOfAFindingAndItsDuplicates(t *testing.T) {
 	}
 	require.Equal(t, []string{"p-unrelated", "p-canonical-2", "p-canonical-1"}, list(namespace, ""),
 		"no finding ID lists the proposals of the findings that duplicate none, as the SQLite engine does")
+}
+
+// A file path filter compares the start of a path, which an index holds,
+// alongside the whole path: findings whose paths share a start and differ
+// after it are told apart.
+func TestListFindingsOfAFilePath(t *testing.T) {
+	t.Parallel()
+	store := newDataset(t)
+	epoch := advance(t, store)
+	deep := strings.Repeat("d/", 150)
+	paths := map[string]string{
+		"a-1": deep + "a.go", "a-2": deep + "a.go", "b-1": deep + "b.go",
+		"c-1": "short.go", "u-1": strings.Repeat("ü", 255) + "/a.go", "u-2": strings.Repeat("ü", 255) + "/b.go",
+		"none-1": "",
+	}
+	for id, path := range paths {
+		finding := pagedFinding(id, "high", "validated", "high", "open")
+		finding.FilePath = path
+		require.NoError(t, store.UpsertFinding(writeContext(t, store, epoch, "UpsertFinding"), finding))
+	}
+	list := func(path string) pagedList {
+		return func(limit int, cursor string) ([]string, string, error) {
+			return identities(func(f storagev1.Finding) string { return f.ID })(store.ListFindings(t.Context(),
+				storagev1.FindingFilter{Namespace: namespace, RepositoryScan: pagedRepo, FilePath: path, Limit: limit, Cursor: cursor}))
+		}
+	}
+	of := func(path string) []string {
+		ids, next, err := list(path)(len(paths)+1, "")
+		require.NoError(t, err)
+		require.Empty(t, next)
+		slices.Sort(ids)
+		return ids
+	}
+	require.Equal(t, []string{"a-1", "a-2"}, of(deep+"a.go"))
+	require.Equal(t, []string{"b-1"}, of(deep+"b.go"))
+	require.Equal(t, []string{"c-1"}, of("short.go"))
+	require.Equal(t, []string{"u-1"}, of(strings.Repeat("ü", 255)+"/a.go"))
+	require.Equal(t, []string{"u-2"}, of(strings.Repeat("ü", 255)+"/b.go"))
+	require.Empty(t, of(deep[:256]), "the start of a path is not the path")
+	require.Empty(t, of(deep+"c.go"))
+	require.Empty(t, of("SHORT.go"))
+	require.Len(t, of(""), len(paths), "no path lists the findings of every file")
+
+	first, next, err := list(deep+"a.go")(1, "")
+	require.NoError(t, err)
+	require.NotEmpty(t, next)
+	second, next, err := list(deep+"a.go")(1, next)
+	require.NoError(t, err)
+	require.NotEmpty(t, next)
+	last, next, err := list(deep+"a.go")(1, next)
+	require.NoError(t, err)
+	require.Empty(t, next)
+	require.Empty(t, last)
+	both := append(first, second...)
+	slices.Sort(both)
+	require.Equal(t, []string{"a-1", "a-2"}, both)
 }
