@@ -101,19 +101,20 @@ func TestPoolLimitAndMaintenanceDefaults(t *testing.T) {
 	require.Equal(t, 16, opts.maxConns)
 	require.Equal(t, 2, opts.controlMaxConns)
 	require.Equal(t, 4, opts.minConns)
-	require.Equal(t, [3]int{128, 6, 2}, limitsOf(opts), "interactive, bulk and background calls for a pool of 16")
+	require.Equal(t, [3]int{128, 16, 2}, limitsOf(opts), "interactive, bulk and background calls for a pool of 16")
 	require.EqualValues(t, adapterkit.DefaultMaxConcurrentStreams, concurrentStreams(callLimits(opts)))
 	require.Equal(t, time.Minute, opts.receiptPruneInterval)
 	require.Equal(t, 25, opts.receiptPruneBatch)
 	require.Empty(t, opts.metricsAddress)
 
 	opts = parse("--max-conns", "64")
-	require.Equal(t, [3]int{512, 24, 8}, limitsOf(opts), "the limits follow the pool")
-	require.EqualValues(t, 512+24+8+adapterkit.DefaultLimits().MaxConcurrent[storagev1.CallControl], concurrentStreams(callLimits(opts)),
+	require.Equal(t, [3]int{512, 64, 8}, limitsOf(opts), "the limits follow the pool")
+	require.EqualValues(t, 512+64+8+adapterkit.DefaultLimits().MaxConcurrent[storagev1.CallControl], concurrentStreams(callLimits(opts)),
 		"one client connection carries every call the limits admit")
 	for _, size := range []int{8, 16, 24, 32, 64, 128} {
 		limits := limitsOf(parse("--max-conns", strconv.Itoa(size)))
-		require.Equal(t, size/2, limits[1]+limits[2], "bulk and background calls together get half of a pool of %d", size)
+		require.Equal(t, size, limits[1], "bulk calls are admitted for the whole pool of %d", size)
+		require.Equal(t, size/8, limits[2], "background calls get an eighth of a pool of %d", size)
 	}
 	require.Equal(t, [3]int{8, 1, 1}, limitsOf(parse("--max-conns", "1")), "no limit derives to zero, which adapterkit reads as unset")
 

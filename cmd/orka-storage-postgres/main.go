@@ -63,14 +63,11 @@ const (
 	// each connection of the main pool: 128 for the default pool, which is
 	// adapterkit's own default.
 	interactiveCallsPerConn = 8
-	// Bulk and background calls together are admitted for half the main
-	// pool's connections, so that however long they hold them, with large
-	// results or a long export, the other half is left to interactive
-	// calls. adapterkit's own defaults admit 16 of each, which is the whole
-	// default pool twice over. Bulk calls are on every Task's path and
-	// background calls on none, so bulk calls get three eighths of the pool
-	// and background calls one eighth.
-	bulkCallEighths       = 3
+	// Bulk calls are admitted for the whole main pool, as adapterkit's own
+	// default does for the default pool: SaveResult, GetResult and sealed
+	// turn finalizations are on every Task's path, and Orka does not retry a
+	// refused read, so a lower limit would refuse them under load.
+	// Background calls are on no Task's path and get one eighth of the pool.
 	backgroundCallEighths = 1
 	// maxPoolConns bounds either pool's size.
 	maxPoolConns = 1 << 16
@@ -156,7 +153,7 @@ func parseOptions(args []string, output io.Writer) (command string, opts options
 	flags.IntVar(&opts.maxInteractiveCalls, "max-interactive-calls", 0,
 		"interactive calls served at once; a call beyond the limit is refused as overloaded (default 8 x --max-conns)")
 	flags.IntVar(&opts.maxBulkCalls, "max-bulk-calls", 0,
-		"bulk calls served at once: results, artifacts and sealed records (default 3/8 of --max-conns)")
+		"bulk calls served at once: results, artifacts and sealed records (default --max-conns)")
 	flags.IntVar(&opts.maxBackgroundCalls, "max-background-calls", 0,
 		"background calls served at once: maintenance, import and export (default 1/8 of --max-conns)")
 	flags.DurationVar(&opts.receiptPruneInterval, "receipt-prune-interval", defaultReceiptPruneInterval,
@@ -215,7 +212,7 @@ func parseOptions(args []string, output io.Writer) (command string, opts options
 	// A limit of zero would reach adapterkit as unset, and it would put its
 	// own default of 16 in its place.
 	if opts.maxBulkCalls == 0 {
-		opts.maxBulkCalls = max(1, opts.maxConns*bulkCallEighths/8)
+		opts.maxBulkCalls = opts.maxConns
 	}
 	if opts.maxBackgroundCalls == 0 {
 		opts.maxBackgroundCalls = max(1, opts.maxConns*backgroundCallEighths/8)
