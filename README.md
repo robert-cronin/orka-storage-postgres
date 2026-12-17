@@ -40,7 +40,7 @@ PostgreSQL settings to review. In short:
 
 | Flag | Default | |
 | --- | --- | --- |
-| `--max-conns`, `--control-max-conns` | 16, 2 | Size of the main and the control connection pool. |
+| `--max-conns`, `--read-max-conns`, `--control-max-conns` | 16, 8, 2 | Size of the main, the read and the control connection pool. |
 | `--min-conns` | 4 | Connections each pool keeps open, capped at its size. |
 | `--max-interactive-calls`, `--max-bulk-calls`, `--max-background-calls` | 8, 1 and ⅛ times `--max-conns` | Calls admitted at once, by class; one more is refused as overloaded. |
 | `--receipt-prune-interval`, `--receipt-prune-batch` | `1m`, 25 | Pruning of expired operation receipts; an interval of `0` turns it off. |

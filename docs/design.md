@@ -359,14 +359,22 @@ with `--password-host`; any other host is refused, so a DNS alias or an
 address cannot carry a stored password to an Azure server. An
 `*.postgres.database.azure.com` host is refused even when named.
 
-**Pools.** Two `pgxpool` pools on direct connections (port 5432):
+**Pools.** Three `pgxpool` pools on direct connections (port 5432):
 
 - a control pool (default 2 connections) for the methods the catalog gives
   `CallControl`, such as `Describe`, `HealthCheck`,
   `AdvanceControllerEpoch`, `ResolveOperation` and the binding methods, so
   health and ownership checks get through when storage traffic saturates the
   main pool;
-- a main pool (default 16) for everything else.
+- a read pool (default 8, none with `--read-max-conns=0`) for the reads no
+  write waits for: the interactive reads, such as lists, searches and
+  reports, and `GetResult`. They run the same `SERIALIZABLE READ ONLY`
+  transaction on the same server as on any other pool, so a read still sees
+  every write that returned before it began; only the queue for a connection
+  differs;
+- a main pool (default 16) for everything else: every write, the Task data
+  fence reads Orka makes before each fenced write, and the other bulk and the
+  background reads.
 
 Connections live at most 45 minutes with jitter, so they renew their tokens
 and follow DNS after a failover, and idle ones close after 5 minutes, except
@@ -384,10 +392,10 @@ more than one replica.
 
 **Admission.** adapterkit admits a bounded number of calls of each class and
 refuses the next as overloaded. The limits follow the main pool: 8 times its
-size for interactive calls, three eighths of it for bulk calls and one eighth
-for background calls, each settable by flag, so bulk and background calls
-together never hold more than half the pool's connections. An admitted call
-that finds every connection in use waits for one. The adapter checks readiness every 2
+size for interactive calls, its size for bulk calls and one eighth of it for
+background calls, each settable by flag. They count a class's reads and
+writes together, whichever pool serves them. An admitted call that finds
+every connection of its pool in use waits for one. The adapter checks readiness every 2
 seconds, under the 5 seconds a description of the dataset stays good for
 admitting reads, so no read describes the Store first.
 [operations.md](operations.md) has the flags, the metrics and the PostgreSQL
